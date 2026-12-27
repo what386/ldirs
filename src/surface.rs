@@ -59,6 +59,7 @@ impl Buffer {
             queue,
             busy.clone(),
         );
+
         pool.destroy();
         Ok(Self {
             proxy,
@@ -95,6 +96,7 @@ impl Buffer {
             self.size[1],
             self.size[0] * 4,
         )?;
+
         let cr = Context::new(&surface)?;
         cr.set_operator(cairo::Operator::Clear);
         cr.paint()?;
@@ -177,6 +179,7 @@ impl Globals {
         for rect in rects {
             region.add(rect.at[0], rect.at[1], rect.size[0], rect.size[1]);
         }
+
         surface.set_input_region(Some(&region));
         region.destroy();
     }
@@ -192,6 +195,7 @@ impl Tile {
         let sub = globals
             .subcompositor
             .get_subsurface(&surface, parent, queue, ());
+
         let viewport = globals.viewporter.get_viewport(&surface, queue, ());
         globals.set_input(&surface, queue, &[]);
         Self {
@@ -219,6 +223,7 @@ impl Tile {
         {
             return (images.icon.clone(), images.emblem.clone());
         }
+
         let (icon, emblem) = load(scale.div_ceil(120) as i32);
         self.images = Some(CachedImages {
             key,
@@ -244,6 +249,7 @@ impl Tile {
             self.at = Some(at);
             changed = true;
         }
+
         let size = scene.rect.size;
         let solid = scene.key == TileKey::Band;
         let logical = if solid { [1; 2] } else { size };
@@ -265,11 +271,13 @@ impl Tile {
                         .iter()
                         .position(|slot| slot.as_ref().is_none_or(Buffer::available))
                 });
+
             if let Some(index) = free {
                 let slot = &mut self.slots[index];
                 if slot.as_ref().is_none_or(|buf| buf.size != pixels) {
                     *slot = Some(Buffer::new(&globals.shm, queue, pixels)?);
                 }
+
                 let buffer = slot.as_ref().unwrap();
                 buffer.render(logical, draw)?;
                 buffer.attach(&self.surface);
@@ -279,14 +287,17 @@ impl Tile {
                 waiting = true;
             }
         }
+
         if self.size != size && !waiting {
             self.viewport.set_destination(size[0], size[1]);
             self.size = size;
             commit = true;
         }
+
         if commit {
             self.surface.commit();
         }
+
         Ok((changed || commit, waiting))
     }
 }
@@ -362,6 +373,7 @@ impl LayerSurface {
             ),
             LayerRole::Rename => ("desktop_icons_rename", None),
         };
+
         let role = globals.shell.get_layer_surface(
             &surface,
             Some(output),
@@ -370,6 +382,7 @@ impl LayerSurface {
             queue,
             kind,
         );
+
         let viewport = globals.viewporter.get_viewport(&surface, queue, ());
         use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
         role.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
@@ -381,9 +394,11 @@ impl LayerSurface {
                 if role.version() >= 4 {
                     role.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
                 }
+
                 globals.set_input(&surface, queue, &[]);
             }
         }
+
         surface.commit();
         Ok(Self {
             surface,
@@ -403,10 +418,12 @@ impl LayerSurface {
         if self.size == size || size.contains(&0) {
             return;
         }
+
         self.viewport.set_destination(size[0], size[1]);
         if self.size.contains(&0) {
             self._transparent.attach(&self.surface);
         }
+
         self.size = size;
         self.surface.commit();
     }
@@ -418,6 +435,7 @@ impl Drop for LayerSurface {
         if let Some(fractional) = &self.fractional {
             fractional.destroy();
         }
+
         self.viewport.destroy();
         self.role.destroy();
         self.surface.destroy();
@@ -445,6 +463,7 @@ impl Output {
         if size.contains(&0) {
             return None;
         }
+
         Some(Screen {
             id,
             name: self.name.clone(),
@@ -459,6 +478,7 @@ impl Output {
         let logical = self
             .logical_size
             .or_else(|| self.layer.as_ref().map(|layer| layer.size));
+
         let pixels = self.mode.map(|[width, height]| {
             if self.rotated {
                 [height, width]
@@ -466,6 +486,7 @@ impl Output {
                 [width, height]
             }
         });
+
         output_render_scale(self.fractional, self.integer, pixels.zip(logical))
     }
 }
@@ -481,11 +502,13 @@ fn output_render_scale(
         if logical.iter().any(|&value| value <= 0) {
             return None;
         }
+
         let x = f64::from(pixels[0]) * 120.0 / f64::from(logical[0]);
         let y = f64::from(pixels[1]) * 120.0 / f64::from(logical[1]);
         ((x - y).abs() <= 2.0 && (30.0..=960.0).contains(&x))
             .then_some(((x + y) / 2.0).round().clamp(30.0, 960.0) as u32)
     });
+
     match (preferred, measured) {
         (Some(preferred), Some(measured)) if preferred.abs_diff(measured) > 2 => measured,
         (Some(preferred), _) => preferred,
@@ -500,6 +523,7 @@ impl Drop for Output {
         if let Some(ext) = &self.ext {
             ext.destroy();
         }
+
         if self.proxy.version() >= 3 {
             self.proxy.release();
         }

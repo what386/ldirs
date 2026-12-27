@@ -43,14 +43,17 @@ impl FileSelection {
                     .paths
                     .iter()
                     .map(|path| gio::File::for_path(path).uri());
+
                 let mut data = String::new();
                 if mime == GNOME_FILES {
                     data.push_str(if self.cut { "cut\n" } else { "copy\n" });
                 }
+
                 for uri in uris {
                     data.push_str(&uri);
                     data.push_str(if mime == URI_LIST { "\r\n" } else { "\n" });
                 }
+
                 Some(data)
             }
             _ => None,
@@ -69,6 +72,7 @@ impl FileSelection {
         } else {
             kde_cut
         };
+
         let mut seen = HashSet::new();
         let paths: Vec<_> = lines
             .map(str::trim)
@@ -76,9 +80,11 @@ impl FileSelection {
             .filter_map(|uri| gio::File::for_uri(uri).path())
             .filter(|path| path.is_absolute() && seen.insert(path.clone()))
             .collect();
+
         if paths.is_empty() {
             return Err("The clipboard contains no local files".into());
         }
+
         Ok(Self { cut, paths })
     }
 }
@@ -122,6 +128,7 @@ impl Offer {
             Self::DataControl(offer) => offer.data::<MimeTypes>(),
             Self::Core(offer) => offer.data::<MimeTypes>(),
         };
+
         types.is_some_and(|types| types.0.lock().unwrap().contains(mime))
     }
 
@@ -132,6 +139,7 @@ impl Offer {
             Self::DataControl(offer) => offer.receive(mime.into(), writer.as_fd()),
             Self::Core(offer) => offer.receive(mime.into(), writer.as_fd()),
         }
+
         Ok(ClipboardRead {
             reader,
             bytes: Vec::new(),
@@ -162,6 +170,7 @@ impl ClipboardRead {
             if self.done {
                 break;
             }
+
             match self.reader.read(&mut buffer) {
                 Ok(0) => self.done = true,
                 Ok(size) => {
@@ -175,6 +184,7 @@ impl ClipboardRead {
                 Err(error) => return Err(error),
             }
         }
+
         Ok(self.done)
     }
 }
@@ -223,6 +233,7 @@ impl Clipboard {
             .ok()
             .map(Manager::DataControl)
             .or_else(|| registry.bind(queue, 1..=3, ()).ok().map(Manager::Core));
+
         Self {
             queue: queue.clone(),
             manager,
@@ -241,6 +252,7 @@ impl Clipboard {
         if self.seat.as_ref() == seat {
             return;
         }
+
         self.offer = None;
         self.device = match (&self.manager, seat) {
             (Some(Manager::DataControl(manager)), Some(seat)) => Some(Device::DataControl(
@@ -276,6 +288,7 @@ impl Clipboard {
         if selection.cut {
             self.cut_paths.extend(selection.paths.iter().cloned());
         }
+
         let data = Arc::new(selection.clone());
         self.source = match (&self.manager, &self.device) {
             (Some(Manager::DataControl(manager)), Some(Device::DataControl(device))) => {
@@ -283,6 +296,7 @@ impl Clipboard {
                 for mime in FILE_TYPES {
                     source.offer(mime.into());
                 }
+
                 device.set_selection(Some(&source));
                 Some(Source::DataControl(source))
             }
@@ -291,6 +305,7 @@ impl Clipboard {
                 for mime in FILE_TYPES {
                     source.offer(mime.into());
                 }
+
                 device.set_selection(Some(&source), serial);
                 Some(Source::Core(source))
             }
@@ -303,12 +318,14 @@ impl Clipboard {
         if !self.has_cut() {
             return false;
         }
+
         if self.source.is_some() {
             self.clear(serial);
         } else {
             // A cut kept locally never took ownership of the Wayland clipboard.
             self.selection_lost();
         }
+
         true
     }
 
@@ -318,6 +335,7 @@ impl Clipboard {
             Some(Device::Core(device)) if serial != 0 => device.set_selection(None, serial),
             _ => {}
         }
+
         self.source = None;
         self.selection_lost();
         self.offer = None;
@@ -333,6 +351,7 @@ impl Clipboard {
         if self.source.is_none() {
             self.generation = self.generation.wrapping_add(1);
         }
+
         self.offer = offer;
     }
 
@@ -344,9 +363,11 @@ impl Clipboard {
                 generation: Some(self.generation),
             }));
         }
+
         let Some(offer) = &self.offer else {
             return Ok(None);
         };
+
         let mime = if offer.has(GNOME_FILES) {
             GNOME_FILES
         } else if offer.has(URI_LIST) {
@@ -354,11 +375,13 @@ impl Clipboard {
         } else {
             return Ok(None);
         };
+
         let files = offer.read(mime).map_err(|error| error.to_string())?;
         let kde_cut = (mime == URI_LIST && offer.has(KDE_CUT))
             .then(|| offer.read(KDE_CUT))
             .transpose()
             .map_err(|error| error.to_string())?;
+
         self.pending = Some(PendingPaste {
             folder,
             files,
@@ -381,8 +404,10 @@ impl Clipboard {
                 .kde_cut
                 .as_mut()
                 .map_or(Ok(true), ClipboardRead::poll)?;
+
             Ok(files && flag)
         });
+
         match ready {
             Ok(false) if Instant::now() < pending.deadline => return None,
             Ok(false) => {
@@ -395,10 +420,12 @@ impl Clipboard {
             }
             Ok(true) => {}
         }
+
         let pending = self.pending.take().unwrap();
         let kde_cut = pending
             .kde_cut
             .is_some_and(|value| value.bytes.first() == Some(&b'1'));
+
         Some(
             FileSelection::parse(&pending.files.bytes, pending.mime, kde_cut).map(|selection| {
                 Paste {
@@ -414,6 +441,7 @@ impl Clipboard {
         if result.moved.is_empty() {
             return;
         }
+
         if result.generation.is_none() {
             // A direct drag or removal only consumes the moved paths from an outstanding cut.
             if let Some(owned) = &self.owned
@@ -426,17 +454,21 @@ impl Clipboard {
                     .filter(|path| !result.moved.contains(path))
                     .cloned()
                     .collect();
+
                 if paths.is_empty() {
                     self.cancel_cut(serial);
                 } else {
                     self.set(FileSelection { cut: true, paths }, serial);
                 }
             }
+
             return;
         }
+
         if !result.cut || result.generation != Some(self.generation) {
             return;
         }
+
         if result.remaining.is_empty() {
             self.clear(serial);
         } else {
@@ -468,6 +500,7 @@ impl Paste {
             cut: self.selection.cut,
             generation: self.generation,
         };
+
         for path in self.selection.paths {
             match transfer(&path, &self.folder, self.selection.cut) {
                 Ok(()) if self.selection.cut => result.moved.push(path),
@@ -478,6 +511,7 @@ impl Paste {
                 }
             }
         }
+
         result
     }
 }
@@ -486,20 +520,24 @@ fn transfer(source: &Path, folder: &Path, cut: bool) -> Result<(), Box<dyn std::
     let filename = source
         .file_name()
         .ok_or_else(|| io::Error::other("Missing filename"))?;
+
     let folder = folder.canonicalize()?;
     let destination = folder.join(filename);
     let metadata = source.symlink_metadata()?;
     if metadata.is_dir() && folder.starts_with(source.canonicalize()?) {
         return Err(io::Error::other("A folder cannot be pasted into itself").into());
     }
+
     let original_folder = source
         .parent()
         .ok_or_else(|| io::Error::other("Missing source folder"))?
         .canonicalize()?;
+
     if cut {
         if folder != original_folder {
             move_file(source, &destination)?;
         }
+
         return Ok(());
     }
 
@@ -521,15 +559,18 @@ fn transfer(source: &Path, folder: &Path, cut: bool) -> Result<(), Box<dyn std::
                 } else {
                     name.push(format!(" (copy {number})"));
                 }
+
                 if let Some(extension) = source.extension() {
                     name.push(".");
                     name.push(extension);
                 }
+
                 destination = folder.join(name);
             }
             Err(error) => return Err(error.into()),
         }
     }
+
     Err(io::Error::other("Could not find a free filename").into())
 }
 
@@ -560,6 +601,7 @@ fn copy_item(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Err
     } else {
         return Err(io::Error::other("Unsupported file type").into());
     }
+
     Ok(())
 }
 
@@ -673,6 +715,7 @@ impl Dispatch<control_source::ZwlrDataControlSourceV1, Arc<FileSelection>> for A
                     state.clipboard.selection_lost();
                     state.dirty = true;
                 }
+
                 source.destroy();
             }
             _ => {}
@@ -698,6 +741,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<FileSelection>> for App {
                     state.clipboard.selection_lost();
                     state.dirty = true;
                 }
+
                 source.destroy();
             }
             _ => {}
@@ -717,6 +761,7 @@ mod tests {
             cut: true,
             paths: vec![path.clone()],
         };
+
         for mime in [GNOME_FILES, URI_LIST] {
             let data = original.data(mime).unwrap();
             assert!(data.contains("A%20file%20%231.txt"));
@@ -738,15 +783,18 @@ mod tests {
             fs::read_to_string(source.join("contents")).unwrap(),
             "example"
         );
+
         let copy = root.path().join("Folder (copy)");
         assert_eq!(
             fs::read_to_string(copy.join("contents")).unwrap(),
             "example"
         );
+
         assert_eq!(
             fs::read_link(copy.join("link")).unwrap(),
             Path::new("contents")
         );
+
         assert!(transfer(&source, &source, false).is_err());
     }
 

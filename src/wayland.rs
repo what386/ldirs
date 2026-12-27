@@ -51,6 +51,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         })?,
         fractional: registry.bind(&queue, 1..=1, ()).ok(),
     };
+
     gtk::init()?;
     let mut app = App::new(args.config(), args, Clipboard::new(&registry, &queue));
     app.globals = Some(globals);
@@ -67,6 +68,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
             cursor[0].clone(),
         ));
     }
+
     for global in registry.contents().clone_list() {
         app.bind(
             registry.registry(),
@@ -76,6 +78,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
             &queue,
         );
     }
+
     let context = gtk::glib::MainContext::default();
     let backend = connection.backend();
     loop {
@@ -84,6 +87,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
                 break;
             }
         }
+
         events.dispatch_pending(&mut app)?;
         app.tick(&queue)?;
         let mut flags = libc::POLLIN;
@@ -96,14 +100,17 @@ pub fn run(args: Args) -> Result<(), Failure> {
             }
             Err(error) => return Err(error.into()),
         }
+
         let Some(read) = events.prepare_read() else {
             continue;
         };
+
         let mut fd = libc::pollfd {
             fd: backend.poll_fd().as_raw_fd(),
             events: flags,
             revents: 0,
         };
+
         // The backend owns the descriptor and the read guard keeps its event state synchronized.
         let ready = unsafe { libc::poll(&mut fd, 1, 16) };
         if ready < 0 {
@@ -112,6 +119,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
                 return Err(error.into());
             }
         }
+
         if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match read.read() {
                 Ok(_) => {}
@@ -163,11 +171,13 @@ impl App {
         if let Some(cursor) = self.cursor.take() {
             cursor.destroy();
         }
+
         if let Some(pointer) = self.pointer.take()
             && pointer.version() >= 3
         {
             pointer.release();
         }
+
         self.leave();
         self.cancel_gesture();
     }
@@ -178,6 +188,7 @@ impl App {
         {
             keyboard.release();
         }
+
         self.keymap = None;
         self.keyboard_focused = false;
         self.dirty = true;
@@ -206,6 +217,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                         state.leave();
                     }
                 }
+
                 if state.seat.as_ref().is_some_and(|(id, _)| *id == name) {
                     state.remove_pointer();
                     state.remove_keyboard();
@@ -214,6 +226,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                     {
                         seat.release();
                     }
+
                     if let Some(seat) = globals
                         .clone_list()
                         .into_iter()
@@ -240,6 +253,7 @@ impl Dispatch<wl_output::WlOutput, u32> for App {
         let Some(output) = state.outputs.get_mut(id) else {
             return;
         };
+
         match event {
             wl_output::Event::Geometry {
                 x, y, transform, ..
@@ -248,6 +262,7 @@ impl Dispatch<wl_output::WlOutput, u32> for App {
                     output.geometry = [x, y];
                     state.reload_layout |= output.logical.is_none();
                 }
+
                 use wl_output::Transform;
                 output.rotated = matches!(
                     transform,
@@ -294,6 +309,7 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for App {
         let Some(output) = state.outputs.get_mut(id) else {
             return;
         };
+
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } if output.logical != Some([x, y]) => {
                 output.logical = Some([x, y]);
@@ -353,11 +369,14 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerRole> for App {
                 }
                 _ => {}
             }
+
             return;
         };
+
         let Some(output) = state.outputs.get_mut(id) else {
             return;
         };
+
         match event {
             zwlr_layer_surface_v1::Event::Configure {
                 serial,
@@ -370,6 +389,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerRole> for App {
                         width.clamp(1, 65_535) as i32,
                         height.clamp(1, 65_535) as i32,
                     ];
+
                     if layer.size != size {
                         layer.resize(size);
                         state.reload_layout = true;
@@ -432,6 +452,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             } else if state.pointer.is_some() {
                 state.remove_pointer();
             }
+
             if caps.contains(wl_seat::Capability::Keyboard) {
                 if state.keyboard.is_none() {
                     state.keyboard = Some(seat.get_keyboard(queue, ()));
@@ -489,6 +510,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         surface.damage_buffer(0, 0, width as i32, height as i32);
                         surface.commit();
                     }
+
                     state.motion([surface_x.floor() as i32, surface_y.floor() as i32]);
                 }
             }
@@ -510,6 +532,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 if button_state == wl_pointer::ButtonState::Pressed {
                     state.input_serial = serial;
                 }
+
                 state.button(
                     button,
                     button_state == wl_pointer::ButtonState::Pressed,
@@ -546,6 +569,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         xkb::KEYMAP_COMPILE_NO_FLAGS,
                     )
                 };
+
                 state.keymap = keymap.ok().flatten().map(|keymap| xkb::State::new(&keymap));
             }
             wl_keyboard::Event::Modifiers {
@@ -566,6 +590,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 if let Some(keymap) = &mut state.keymap {
                     keymap.update_mask(0, 0, 0, 0, 0, 0);
                 }
+
                 state.dirty = true;
             }
             wl_keyboard::Event::Key {

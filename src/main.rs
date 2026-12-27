@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // A Rust port of ld-icons 0.5.2 by Thomas Funk.
-
 mod app;
 mod clipboard;
 mod config;

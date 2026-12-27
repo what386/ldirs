@@ -13,6 +13,7 @@ static CATALOG: LazyLock<Option<Catalog>> = LazyLock::new(|| {
             _ => {}
         }
     }
+
     None
 });
 

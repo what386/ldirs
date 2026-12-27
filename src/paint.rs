@@ -28,6 +28,7 @@ fn font(config: &Config, size: f64) -> pango::FontDescription {
     let mut font = pango::FontDescription::from_string(
         config.label_font.as_deref().unwrap_or(&config.ui_font),
     );
+
     font.set_absolute_size(size * f64::from(pango::SCALE));
     font
 }
@@ -112,6 +113,7 @@ pub fn measure_labels<'a>(
     icons.map(move |icon| {
         let preserve_extension =
             icon.kind != "inode/directory" && icon.launcher.is_none() && !icon.drive;
+
         (
             icon.id,
             measure_label(&layout, &icon.name, preserve_extension, config),
@@ -132,6 +134,7 @@ fn middle_ellipsis(layout: &pango::Layout, name: &str, extension: &str, width: i
         layout.set_text(candidate);
         layout.size().0 <= width
     };
+
     // Reserve the extension before fitting the basename. Very long extensions keep their tail.
     let extension_fits = fits(&format!("…{extension}"));
     let suffix = if extension_fits { extension } else { "" };
@@ -141,6 +144,7 @@ fn middle_ellipsis(layout: &pango::Layout, name: &str, extension: &str, width: i
         .map(|(index, _)| index)
         .chain(std::iter::once(stem.len()))
         .collect();
+
     let len = boundaries.len() - 1;
     let candidate = |keep: usize| {
         let prefix = if extension_fits { keep.div_ceil(2) } else { 0 };
@@ -152,6 +156,7 @@ fn middle_ellipsis(layout: &pango::Layout, name: &str, extension: &str, width: i
             stem[tail..].trim_start()
         )
     };
+
     let mut low = 0;
     let mut high = len;
     while low < high {
@@ -162,6 +167,7 @@ fn middle_ellipsis(layout: &pango::Layout, name: &str, extension: &str, width: i
             high = mid - 1;
         }
     }
+
     candidate(low)
 }
 
@@ -172,6 +178,7 @@ fn wrap_filename(layout: &pango::Layout, name: &str, suffix: &str, width: i32) -
     let next = layout
         .line_readonly(1)
         .map(|line| line.start_index() as usize);
+
     layout.set_width(-1);
     let Some(next) = next else {
         let shown = if layout.size().0 <= width {
@@ -179,8 +186,10 @@ fn wrap_filename(layout: &pango::Layout, name: &str, suffix: &str, width: i32) -
         } else {
             middle_ellipsis(layout, name, suffix, width)
         };
+
         return vec![shown];
     };
+
     let (first, rest) = name.split_at(next.min(name.len() - suffix.len()));
     let rest = rest.trim_start();
     layout.set_text(rest);
@@ -189,6 +198,7 @@ fn wrap_filename(layout: &pango::Layout, name: &str, suffix: &str, width: i32) -
     } else {
         middle_ellipsis(layout, rest, suffix, width)
     };
+
     vec![first.trim_end().to_owned(), second]
 }
 
@@ -202,11 +212,13 @@ fn measure_label(
     let name = name
         .replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
         .replace('\0', "�");
+
     let suffix = if preserve_extension {
         extension(&name)
     } else {
         ""
     };
+
     let wrapped = wrap_filename(layout, &name, suffix, width - 2 * ICON_PADDING);
     let [icon_x, icon_y] = config.icon_offset();
     let label_y = icon_y + config.icon_size + 5;
@@ -226,6 +238,7 @@ fn measure_label(
             LabelLine { name, at }
         })
         .collect();
+
     let left = (left - ICON_PADDING).max(0);
     let right = (right + ICON_PADDING).min(width);
     let bottom = (y + 3).min(height);
@@ -233,12 +246,14 @@ fn measure_label(
         at: [left, label_y - 2],
         size: [right - left, bottom - label_y + 2],
     };
+
     let left = left.min(icon_x - ICON_PADDING);
     let right = right.max(icon_x + config.icon_size + ICON_PADDING);
     let highlight = Rect {
         at: [left, 0],
         size: [right - left, bottom],
     };
+
     IconLabel {
         lines,
         background,
@@ -277,6 +292,7 @@ pub fn load_icon(icon: &Icon, size: i32, scale: i32) -> Option<Pixbuf> {
     {
         return Some(image);
     }
+
     let gio_icon = if icon.drive {
         gio::ThemedIcon::from_names(&["drive-removable-media", "drive-harddisk"]).upcast()
     } else if let Some(app_icon) = icon.launcher.as_ref().and_then(AppInfoExt::icon) {
@@ -284,12 +300,14 @@ pub fn load_icon(icon: &Icon, size: i32, scale: i32) -> Option<Pixbuf> {
     } else {
         gio::content_type_get_icon(&icon.kind)
     };
+
     themed(&gio_icon, size, scale).or_else(|| {
         let name = if icon.kind == "inode/directory" {
             "folder"
         } else {
             "text-x-generic"
         };
+
         themed(&gio::ThemedIcon::new(name).upcast(), size, scale)
     })
 }
@@ -316,6 +334,7 @@ pub fn load_emblem(icon: &Icon, config: &Config, scale: i32) -> Option<Pixbuf> {
     } else {
         return None;
     };
+
     let size = (config.icon_size / 3).max(12);
     if let Some(dir) = &config.emblems {
         for name in names {
@@ -325,6 +344,7 @@ pub fn load_emblem(icon: &Icon, config: &Config, scale: i32) -> Option<Pixbuf> {
                 } else {
                     dir.join(name).with_extension(extension)
                 };
+
                 if path.is_file()
                     && let Ok(image) =
                         Pixbuf::from_file_at_scale(path, size * scale, size * scale, true)
@@ -334,6 +354,7 @@ pub fn load_emblem(icon: &Icon, config: &Config, scale: i32) -> Option<Pixbuf> {
             }
         }
     }
+
     themed(&gio::ThemedIcon::from_names(names).upcast(), size, scale)
 }
 
@@ -343,6 +364,7 @@ pub fn icon_tint(image: Option<Pixbuf>, cut: bool) -> Option<Pixbuf> {
         image.saturate_and_pixelate(&gray, 0.0, false);
         return Some(gray);
     }
+
     Some(image)
 }
 
@@ -370,6 +392,7 @@ pub fn icon(
             [r, g, b, a]
         }
     };
+
     let size = config.icon_size;
     let [x, y] = config.icon_offset();
     if state != 0 {
@@ -391,6 +414,7 @@ pub fn icon(
             shade(config.label_bg),
         )?;
     }
+
     if let Some(image) = images.0 {
         pixbuf(cr, image, [x, y], size, alpha)?;
     } else {
@@ -409,6 +433,7 @@ pub fn icon(
             )?;
         }
     }
+
     if icon.readonly || icon.symlink {
         let badge = (size / 3).max(12);
         let at = [x + size - badge, y + size - badge];
@@ -422,17 +447,21 @@ pub fn icon(
                 config,
                 f64::from(badge - 3),
             );
+
             text(cr, &mark, f64::from(at[0] + 1), at[1].into(), [1.0; 4]);
         }
     }
+
     let layout = filename_layout(
         &pangocairo::functions::create_context(cr),
         &font(config, config.label_size),
     );
+
     if let Some(entry) = editor {
         let area = label.edit_area([0; 2], config.tile_size()[0]);
         return edit_text(cr, &layout, entry, area, shade(config.text[state]));
     }
+
     for line in &label.lines {
         let [x, y] = line.at;
         layout.set_text(&line.name);
@@ -445,6 +474,7 @@ pub fn icon(
         );
         text(cr, &layout, x.into(), y.into(), shade(config.text[state]));
     }
+
     Ok(())
 }
 
@@ -466,6 +496,7 @@ fn position_edit(
         let scroll = (bottom - height)
             .max(0)
             .min((layout.pixel_size().1 - height).max(0));
+
         return (
             [
                 (area.center_x - f64::from(line_width) / 2.0).floor() as i32,
@@ -474,6 +505,7 @@ fn position_edit(
             caret,
         );
     }
+
     let (_, logical) = layout.pixel_extents();
     let (caret, _) = layout.cursor_pos(entry.cursor as i32);
     let x = if logical.width() < width {
@@ -482,6 +514,7 @@ fn position_edit(
         let cursor = caret.x().div_euclid(pango::SCALE);
         -(cursor - width + 1).clamp(0, logical.width() - width + 1)
     };
+
     ([x, 0], caret)
 }
 
@@ -490,6 +523,7 @@ pub fn entry_index(rename: &Rename, config: &Config, point: Point) -> usize {
         &pangocairo::FontMap::default().create_context(),
         &font(config, config.label_size),
     );
+
     let (at, _) = position_edit(&layout, &rename.entry, rename.area);
     let x = (point[0] - at[0]) * pango::SCALE;
     let y = (point[1] - at[1]).max(0) * pango::SCALE;
@@ -531,6 +565,7 @@ fn edit_text(
         attributes.insert(underline);
         layout.set_attributes(Some(&attributes));
     }
+
     text(cr, layout, x.into(), y.into(), color);
     if selected.is_empty() {
         fill(
@@ -543,6 +578,7 @@ fn edit_text(
             color,
         )?;
     }
+
     cr.restore()
 }
 
@@ -592,6 +628,7 @@ mod tests {
             &pangocairo::FontMap::default().create_context(),
             &font(&config, config.label_size),
         );
+
         (config, layout)
     }
 
@@ -607,6 +644,7 @@ mod tests {
             label.highlight.size[1],
             label.background.at[1] + label.background.size[1]
         );
+
         assert!(label.highlight.size[0] < config.tile_size()[0]);
     }
 
@@ -624,12 +662,14 @@ mod tests {
                 .join(" "),
             "Meeting notes for Tuesday.txt"
         );
+
         let long = measure_label(
             &layout,
             "Meeting notes for the upcoming quarterly planning session in December.tar.gz",
             true,
             &config,
         );
+
         assert_eq!(long.lines.len(), 2);
         assert!(!long.lines[0].name.contains('…'));
         assert!(long.lines[1].name.contains('…'));

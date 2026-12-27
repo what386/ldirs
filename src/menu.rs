@@ -159,15 +159,18 @@ impl Panel {
                 if index > 0 && item.separate {
                     height += GAP;
                 }
+
                 let top = height;
                 height += row_height;
                 let icon = item
                     .action
                     .icon()
                     .and_then(|name| symbolic_icon(name, scale));
+
                 Row { item, icon, top }
             })
             .collect();
+
         let size = [width, height + PADDING];
         Self {
             rect: Rect {
@@ -185,6 +188,7 @@ impl Panel {
         if !self.rect.contains(at) {
             return None;
         }
+
         let y = at[1] - self.rect.at[1];
         self.rows
             .iter()
@@ -201,12 +205,14 @@ impl Menu {
                 items.push(Item::new("Open With…", Action::OpenWith));
             }
         }
+
         if options.selected > 0 && options.local {
             items.extend([
                 Item::new("Cut", Action::Cut).separate(),
                 Item::new("Copy", Action::Copy),
             ]);
         }
+
         if options.clipboard_has_files {
             if !options.clicked_item {
                 items.push(Item::new("Paste", Action::Paste));
@@ -214,18 +220,23 @@ impl Menu {
                 items.push(Item::new("Paste Into", Action::PasteInto));
             }
         }
+
         if !options.clicked_item && options.can_cancel_cut {
             items.push(Item::new("Cancel", Action::CancelCut));
         }
+
         if !options.clicked_item {
             items.push(Item::new("New Folder", Action::NewFolder).separate());
         }
+
         if options.clicked_item && options.local {
             if options.selected == 1 {
                 items.push(Item::new("Rename…", Action::Rename));
             }
+
             items.push(Item::new("Move to Trash", Action::Trash).separate());
         }
+
         items.extend([
             Item::new("Open Desktop Folder", Action::Folder).separate(),
             Item::new("Sort", Action::Submenu(Submenu::Sort)),
@@ -239,6 +250,7 @@ impl Menu {
         let room = screen.rect.size[1] - 2 * PADDING - GAP * separators;
         let row =
             ((config.ui_size * 1.6).ceil() as i32 + 6).min((room / items.len() as i32).max(1));
+
         let width = ((config.ui_size * 18.0).ceil() as i32).min(screen.rect.size[0]);
         let main = Panel::new(
             screen.rect,
@@ -288,6 +300,7 @@ impl Menu {
                 .as_ref()
                 .map(|(kind, panel)| (*kind, panel.focused)),
         );
+
         match hit {
             Some(Hit::Child(index)) => {
                 if let Some((_, panel)) = &mut self.submenu {
@@ -317,6 +330,7 @@ impl Menu {
                 }
             }
         }
+
         previous
             != (
                 self.main.focused,
@@ -334,6 +348,7 @@ impl Menu {
         {
             return;
         }
+
         let Some(index) = self
             .main
             .rows
@@ -342,6 +357,7 @@ impl Menu {
         else {
             return;
         };
+
         let items = match kind {
             Submenu::Sort => vec![
                 Item::new("Sort by Name", Action::Sort(Sort::Name)),
@@ -356,12 +372,15 @@ impl Menu {
                 if self.item_menu {
                     items.push(Item::new("New Folder", Action::NewFolder).separate());
                 }
+
                 if self.can_delete {
                     items.push(Item::new("Delete Permanently…", Action::Delete).separate());
                 }
+
                 items
             }
         };
+
         let width = self.main.rect.size[0];
         let right = self.main.rect.at[0] + width;
         let x = if right + width > self.screen_rect.at[0] + self.screen_rect.size[0] {
@@ -369,6 +388,7 @@ impl Menu {
         } else {
             right - 1
         };
+
         let y = self.main.rect.at[1] + self.main.rows[index].top - PADDING;
         let panel = Panel::new(
             self.screen_rect,
@@ -379,6 +399,7 @@ impl Menu {
             false,
             self.scale,
         );
+
         self.main.focused = Some(index);
         self.submenu = Some((kind, panel));
     }
@@ -395,6 +416,7 @@ fn symbolic_icon(name: &str, scale: u32) -> Option<Pixbuf> {
     if !gtk::is_initialized_main_thread() {
         return None;
     }
+
     gtk::IconTheme::default()?
         .lookup_icon_for_scale(
             name,
@@ -462,6 +484,7 @@ pub fn paint(cr: &Context, config: &Config, panel: &Panel) -> Result<(), cairo::
                 [0.29, 0.31, 0.36, 1.0],
             )?;
         }
+
         if panel.focused == Some(index) {
             rounded(
                 cr,
@@ -474,6 +497,7 @@ pub fn paint(cr: &Context, config: &Config, panel: &Panel) -> Result<(), cairo::
             cr.set_source_rgb(0.21, 0.27, 0.39);
             cr.fill()?;
         }
+
         if let Some(icon) = &row.icon {
             pixbuf(cr, icon, [12, center - 8], 16, 1.0)?;
         } else if row.item.checked {
@@ -485,6 +509,7 @@ pub fn paint(cr: &Context, config: &Config, panel: &Panel) -> Result<(), cairo::
             .then(|| row.item.action.shortcut())
             .flatten()
             .map(|key| layout(cr, key, config, config.ui_size * 0.92));
+
         let shortcut_width = shortcut.as_ref().map_or(0, |key| key.pixel_size().0 + 16);
         let submenu = matches!(row.item.action, Action::Submenu(_));
         let label = layout(cr, row.item.label, config, config.ui_size);
@@ -503,6 +528,7 @@ pub fn paint(cr: &Context, config: &Config, panel: &Panel) -> Result<(), cairo::
         if submenu {
             draw_indicator(cr, [width - 16, center], &[[-2, -4], [2, 0], [-2, 4]])?;
         }
+
         if let Some(shortcut) = shortcut {
             let (size, height) = shortcut.pixel_size();
             text(
@@ -514,6 +540,7 @@ pub fn paint(cr: &Context, config: &Config, panel: &Panel) -> Result<(), cairo::
             );
         }
     }
+
     Ok(())
 }
 
@@ -533,6 +560,7 @@ mod tests {
                 size: [1024, 720],
             },
         };
+
         for (clicked_item, selected, folder_selected) in [
             (false, 0, false),
             (false, 2, false),
@@ -557,30 +585,36 @@ mod tests {
                     },
                     &config,
                 );
+
                 let rows = &menu.main.rows;
                 assert_eq!(
                     rows.iter()
                         .any(|row| matches!(row.item.action, Action::Paste)),
                     !clicked_item
                 );
+
                 assert_eq!(
                     rows.iter()
                         .any(|row| matches!(row.item.action, Action::PasteInto)),
                     folder_selected
                 );
+
                 assert_eq!(
                     rows.iter()
                         .any(|row| matches!(row.item.action, Action::Cut)),
                     selected > 0
                 );
+
                 assert_eq!(
                     rows.iter()
                         .any(|row| matches!(row.item.action, Action::Copy)),
                     selected > 0
                 );
+
                 let cancel = rows
                     .iter()
                     .find(|row| matches!(row.item.action, Action::CancelCut));
+
                 assert_eq!(cancel.is_some(), !clicked_item && can_cancel_cut);
                 if let Some(row) = cancel {
                     assert_eq!(row.item.label, tr("Cancel"));
@@ -588,6 +622,7 @@ mod tests {
                         menu.main.rect.at[0] + 40,
                         menu.main.rect.at[1] + row.top + 2,
                     ];
+
                     assert!(matches!(menu.action(point), Some(Action::CancelCut)));
                 }
             }
@@ -607,6 +642,7 @@ mod tests {
                 size: [1024, 720],
             },
         };
+
         let mut menu = Menu::new(
             &screen,
             [1010, 690],
@@ -624,6 +660,7 @@ mod tests {
             },
             &config,
         );
+
         assert!(
             !menu
                 .main
@@ -637,20 +674,24 @@ mod tests {
                 let entry = menu.main.rows.iter().find(|row| {
                 matches!(row.item.action, Action::Submenu(submenu) if submenu == kind)
             }).unwrap();
+
                 [
                     menu.main.rect.at[0] + 40,
                     menu.main.rect.at[1] + entry.top + 2,
                 ]
             };
+
         assert!(menu.motion(main_point(&menu, Submenu::More)));
         let (_, Some((Submenu::More, more))) = menu.panels() else {
             panic!("Missing More submenu");
         };
+
         let hidden = more
             .rows
             .iter()
             .find(|row| matches!(row.item.action, Action::Hidden))
             .unwrap();
+
         assert!(hidden.item.checked);
         assert!(more.rect.at[0] < menu.main.rect.at[0]);
         let point = [more.rect.at[0] + 40, more.rect.at[1] + hidden.top + 2];
@@ -661,6 +702,7 @@ mod tests {
         let (_, Some((Submenu::Sort, sort))) = menu.panels() else {
             panic!("Missing Sort submenu");
         };
+
         let point = [sort.rect.at[0] + 40, sort.rect.at[1] + PADDING + 2];
         assert!(matches!(menu.action(point), Some(Action::Sort(Sort::Name))));
     }

@@ -28,11 +28,13 @@ impl Rename {
             .file_name()
             .unwrap_or(icon.path.as_os_str())
             .to_string_lossy();
+
         let end = if icon.kind == "inode/directory" {
             name.len()
         } else {
             name.len() - paint::extension(&name).len()
         };
+
         Self {
             id: icon.id,
             path: icon.path.clone(),
@@ -74,6 +76,7 @@ impl Rename {
                 compose::Status::Nothing => {}
             }
         }
+
         self.entry.key(symbol, &text, ctrl, shift)
     }
 
@@ -113,10 +116,12 @@ impl Entry {
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i);
+
         let next = self.name[self.cursor..]
             .graphemes(true)
             .next()
             .map_or(self.cursor, |g| self.cursor + g.len());
+
         match symbol {
             Keysym::a | Keysym::A if ctrl => {
                 self.anchor = 0;
@@ -130,6 +135,7 @@ impl Entry {
                 } else {
                     selection.start
                 };
+
                 self.place_cursor(cursor, shift);
             }
             Keysym::Right | Keysym::KP_Right => {
@@ -138,6 +144,7 @@ impl Entry {
                 } else {
                     selection.end
                 };
+
                 self.place_cursor(cursor, shift);
             }
             Keysym::BackSpace => {
@@ -146,6 +153,7 @@ impl Entry {
                 } else {
                     selection
                 };
+
                 self.replace(range, "");
             }
             Keysym::Delete | Keysym::KP_Delete => {
@@ -154,6 +162,7 @@ impl Entry {
                 } else {
                     selection
                 };
+
                 self.replace(range, "");
             }
             _ if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) => {
@@ -161,6 +170,7 @@ impl Entry {
             }
             _ => return false,
         }
+
         true
     }
 }
@@ -176,6 +186,7 @@ mod tests {
             cursor: 7,
             anchor: 0,
         };
+
         assert!(entry.key(Keysym::a, "a👩🏽‍💻", false, false));
         assert_eq!(entry.name, "a👩🏽‍💻.txt");
         assert!(entry.key(Keysym::BackSpace, "", false, false));

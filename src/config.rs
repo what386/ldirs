@@ -71,9 +71,11 @@ fn expand(value: &str) -> PathBuf {
     {
         return home().join(relative);
     }
+
     if value == "$HOME" {
         return home();
     }
+
     PathBuf::from(value)
 }
 
@@ -165,10 +167,12 @@ impl Config {
             eprintln!("{}: {error}. Using defaults.", path.display());
             data = KeyFile::new();
         }
+
         let ini = Ini {
             data,
             used: RefCell::new(HashSet::new()),
         };
+
         let get = |section, key| ini.get(section, key);
         let integer = |section, key| get(section, key).and_then(|value| value.parse::<i32>().ok());
         let number = |section, key| {
@@ -176,6 +180,7 @@ impl Config {
                 .and_then(|value| value.parse::<f64>().ok())
                 .filter(|n| n.is_finite())
         };
+
         let boolean = |section, key| get(section, key).as_deref().and_then(flag);
         let rgba = |key| {
             get("Appearance", key)
@@ -195,6 +200,7 @@ impl Config {
                 .unwrap_or(180)
                 .clamp(1, 4096),
         ];
+
         let legacy_origin = [
             integer(layout, "start_offset_x")
                 .unwrap_or(50)
@@ -203,16 +209,19 @@ impl Config {
                 .unwrap_or(50)
                 .clamp(0, 16384),
         ];
+
         let spacing = get(layout, "spacing")
             .as_deref()
             .and_then(components::<i32, 2>)
             .unwrap_or(legacy_spacing)
             .map(|value| value.clamp(1, 4096));
+
         let origin = get(layout, "origin")
             .as_deref()
             .and_then(components::<i32, 2>)
             .unwrap_or(legacy_origin)
             .map(|value| value.clamp(0, 16384));
+
         let legacy_direction = get(layout, "grid_direction");
         let legacy_wrap = integer(layout, "grid_wrap_count");
         let grid = Grid {
@@ -226,6 +235,7 @@ impl Config {
                 .unwrap_or(0)
                 .max(0),
         };
+
         let legacy_grid = Grid {
             spacing: [
                 integer(layout, "snap_grid_x")
@@ -245,6 +255,7 @@ impl Config {
             ],
             ..grid
         };
+
         let legacy_snap = boolean(behavior, "snap_to_grid").unwrap_or(true);
         let legacy_overlap = boolean(behavior, "snap_avoid_overlap").unwrap_or(true);
         let placement = get(layout, "placement");
@@ -257,14 +268,17 @@ impl Config {
                 path.display()
             );
         }
+
         let gtk_settings = gtk::is_initialized_main_thread()
             .then(gtk::Settings::default)
             .flatten();
+
         let ui_font = gtk_settings
             .as_ref()
             .and_then(|settings| settings.gtk_font_name())
             .map(|name| name.to_string())
             .unwrap_or_else(|| "Sans 10".into());
+
         let description = pango::FontDescription::from_string(&ui_font);
         let ui_size = f64::from(description.size()) / f64::from(pango::SCALE)
             * if description.is_size_absolute() {
@@ -272,11 +286,14 @@ impl Config {
             } else {
                 96.0 / 72.0
             };
+
         let double_click = gtk_settings
             .as_ref()
             .map_or(300, |settings| settings.gtk_double_click_time());
+
         let legacy_double_click =
             number(behavior, "double_click_timeout").map(|seconds| seconds * 1000.0);
+
         let legacy_tooltip = number(behavior, "tooltip_delay").map(|seconds| seconds * 1000.0);
         let tooltip_delay = match get(behavior, "tooltip_delay_ms").as_deref() {
             Some("off") => None,
@@ -290,10 +307,12 @@ impl Config {
                     / 1000.0,
             )),
         };
+
         let accent = rgba("accent_color");
         let selection_bg = accent
             .or(rgba("selection_bg_color"))
             .unwrap_or(color([0, 102, 204, 255]));
+
         let mut hover = selection_bg;
         hover[3] *= 220.0 / 255.0;
         let hover_bg = rgba("hover_bg_color").unwrap_or(hover);
@@ -316,9 +335,11 @@ impl Config {
                             .map_or_else(|| PathBuf::from("/tmp/nsd.sock"), |value| expand(&value))
                     })
             });
+
         let legacy_positions = get(behavior, "positions_file").map(|value| expand(&value));
         let positions_file =
             get("Desktop", "positions_file").map(|value| config_path(parent, &value));
+
         let directory = get("Desktop", "directory").map(|value| config_path(parent, &value));
         // Pango now supplies fallback fonts. Recognize the old key without using it.
         get(appearance, "fallback_font_path");
@@ -405,6 +426,7 @@ impl Config {
             mount_opener,
             path: path.clone(),
         };
+
         ini.warn_unused(&path);
         config
     }
@@ -436,6 +458,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;

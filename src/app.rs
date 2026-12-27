@@ -78,14 +78,17 @@ impl Nsd {
             if self.next_attempt.is_some_and(|next| now < next) {
                 return false;
             }
+
             self.next_attempt = Some(now + Duration::from_secs(2));
             self.socket = UnixStream::connect(path)
                 .ok()
                 .filter(|socket| socket.set_nonblocking(true).is_ok());
         }
+
         let Some(socket) = self.socket.as_mut() else {
             return false;
         };
+
         let mut data = [0; 8192];
         let count = match socket.read(&mut data) {
             Ok(0) => {
@@ -108,6 +111,7 @@ impl Nsd {
                 return false;
             }
         };
+
         self.pending.extend_from_slice(&data[..count]);
         let mut changed = false;
         if let Some(last) = self.pending.iter().rposition(|b| *b == b'\n') {
@@ -116,6 +120,7 @@ impl Nsd {
                 let Ok(event) = serde_json::from_slice::<NsdEvent>(line) else {
                     continue;
                 };
+
                 match event.action.as_str() {
                     "mounted"
                         if !event.payload.device.is_empty()
@@ -133,10 +138,12 @@ impl Nsd {
                 }
             }
         }
+
         if self.pending.len() > 64 * 1024 {
             self.pending.clear();
             self.socket = None;
         }
+
         changed
     }
 }
@@ -246,6 +253,7 @@ impl App {
             delete_tx,
             delete_rx,
         };
+
         app.watch_directory();
         app
     }
@@ -264,12 +272,14 @@ impl App {
         let Some(globals) = self.globals.as_ref() else {
             return Ok(());
         };
+
         for (&id, output) in &mut self.outputs {
             if output.ext.is_none()
                 && let Some(manager) = &self.xdg_output
             {
                 output.ext = Some(manager.get_xdg_output(&output.proxy, queue, id));
             }
+
             if !output.closed && output.layer.is_none() {
                 output.layer = Some(LayerSurface::new(
                     id,
@@ -280,11 +290,13 @@ impl App {
                 )?);
             }
         }
+
         if self.cursor.is_none()
             && let (Some(manager), Some(pointer)) = (&self.cursor_manager, &self.pointer)
         {
             self.cursor = Some(manager.get_pointer(pointer, queue, ()));
         }
+
         Ok(())
     }
 
@@ -301,6 +313,7 @@ impl App {
                 self.config_stamp = config_stamp;
                 self.apply_config(self.args.config());
             }
+
             let desktop_stamp = stamp(&self.config.desktop);
             if self.desktop_stamp != desktop_stamp {
                 self.desktop_stamp = desktop_stamp;
@@ -310,9 +323,11 @@ impl App {
                 }
             }
         }
+
         if let Some(path) = &self.config.nsd {
             self.reload_files |= self.nsd.poll(path, &mut self.desktop);
         }
+
         self.reload_files |= self.files_changed.replace(false);
         if self.reload_layout {
             self.cancel_gesture();
@@ -327,33 +342,40 @@ impl App {
                 self.reload_desktop(true);
                 self.reload_files = false;
             }
+
             self.reload_layout = false;
             self.dirty = true;
         }
+
         if self.reload_files && self.gesture.is_none() && !self.screens.is_empty() {
             self.reload_desktop(false);
             self.reload_files = false;
             self.dirty = true;
         }
+
         if self.dirty {
             self.selected.retain(|id| self.desktop.get(*id).is_some());
             if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
                 self.set_hover(None);
             }
         }
+
         if self.grace.is_some_and(|until| now >= until) {
             self.grace = None;
             self.dirty = true;
         }
+
         if self.hover_until.is_some_and(|until| now >= until) {
             self.hover_until = None;
             self.tooltip = self.hover.is_some() && self.gesture.is_none() && self.menu.is_none();
             self.dirty |= self.tooltip;
         }
+
         if self.dirty {
             self.render(queue)?;
             self.render_rename(queue)?;
         }
+
         Ok(())
     }
 
@@ -361,16 +383,19 @@ impl App {
         if config == self.config {
             return;
         }
+
         let previous = std::mem::replace(&mut self.config, config);
         let directory_changed = self.config.desktop != previous.desktop;
         let positions_changed = self.config.positions != previous.positions;
         let hidden_changed =
             self.desktop.show_hidden(&self.config) != self.desktop.show_hidden(&previous);
+
         let geometry_changed = self.config.geometry_changed(&previous);
         let layer_changed = self.config.layer != previous.layer;
         let label_changed = self.config.label_font != previous.label_font
             || self.config.label_size != previous.label_size
             || self.config.ui_font != previous.ui_font;
+
         let appearance_changed = label_changed
             || self.config.icon_size != previous.icon_size
             || self.config.emblems != previous.emblems
@@ -386,6 +411,7 @@ impl App {
             self.desktop.drives.clear();
             self.reload_files = true;
         }
+
         if directory_changed || positions_changed {
             let mut desktop = Desktop::new(&self.config);
             desktop.drives = std::mem::take(&mut self.desktop.drives);
@@ -399,6 +425,7 @@ impl App {
             self.watch_directory();
             self.desktop_stamp = stamp(&self.config.desktop);
         }
+
         if layer_changed {
             for output in self.outputs.values_mut() {
                 if let Some(layer) = &output.layer {
@@ -411,17 +438,21 @@ impl App {
                 }
             }
         }
+
         self.reload_layout |= directory_changed || positions_changed || geometry_changed;
         self.reload_files |= hidden_changed;
         if label_changed && !self.reload_layout {
             self.measure_labels();
         }
+
         if self.config.ui_size != previous.ui_size {
             self.dismiss_menu();
         }
+
         if appearance_changed || directory_changed || positions_changed {
             self.artwork_revision = self.artwork_revision.wrapping_add(1);
         }
+
         if self.config.tooltip_delay != previous.tooltip_delay {
             self.tooltip = false;
             self.hover_until = self.hover.and_then(|_| {
@@ -430,9 +461,11 @@ impl App {
                     .map(|delay| Instant::now() + delay)
             });
         }
+
         if self.config.selection_grace != previous.selection_grace {
             self.grace = None;
         }
+
         self.dirty = true;
     }
 
@@ -507,18 +540,22 @@ impl App {
         else {
             return;
         };
+
         let at = add(screen.rect.at, local);
         if self.position == Some(at) {
             return;
         }
+
         self.position = Some(at);
         if self.rename.is_some() {
             return;
         }
+
         if let Some(menu) = &mut self.menu {
             self.dirty |= menu.motion(at);
             return;
         }
+
         if let Some(Gesture::Press { start, .. }) = &self.gesture
             && sub(at, *start).iter().any(|v| v.abs_diff(0) >= 5)
             && let Some(Gesture::Press { id, start, origins }) = self.gesture.take()
@@ -532,10 +569,12 @@ impl App {
             self.set_hover(None);
             self.last_click = None;
         }
+
         let folder_target = match &self.gesture {
             Some(Gesture::Drag { origins, .. }) => self.folder_at(at, origins),
             _ => None,
         };
+
         match &mut self.gesture {
             Some(Gesture::Drag {
                 start,
@@ -588,6 +627,7 @@ impl App {
         {
             return None;
         }
+
         self.desktop
             .icons
             .iter()
@@ -608,6 +648,7 @@ impl App {
         {
             self.dirty = true;
         }
+
         self.set_hover(None);
     }
 
@@ -617,6 +658,7 @@ impl App {
             Some(Gesture::Band { original, .. }) => self.selected = original,
             _ => {}
         }
+
         self.dirty = true;
     }
 
@@ -628,6 +670,7 @@ impl App {
                 self.position
             );
         }
+
         let shift = self.modifier("Shift");
         if let Some(rename) = &mut self.rename {
             if pressed {
@@ -637,6 +680,7 @@ impl App {
                 {
                     let index =
                         paint::entry_index(rename, &self.config, sub(at, rename.area.bounds.at));
+
                     rename.entry.place_cursor(index, shift);
                     rename.changed();
                     self.dirty = true;
@@ -644,17 +688,21 @@ impl App {
                     self.cancel_rename();
                 }
             }
+
             return;
         }
+
         if !pressed {
             let matches_button = match &self.gesture {
                 Some(Gesture::Band { button: start, .. }) => button == *start,
                 Some(_) => button == LEFT,
                 None => false,
             };
+
             if !matches_button {
                 return;
             }
+
             match self.gesture.take() {
                 Some(Gesture::Press { id, start, .. }) => {
                     if self.last_click.is_some_and(|(previous, time, at)| {
@@ -680,6 +728,7 @@ impl App {
                         .and_then(|at| self.folder_at(at, &origins))
                         .and_then(|folder| self.desktop.get(folder))
                         .map(|icon| icon.path.clone());
+
                     if let Some(folder) = target {
                         let paths = self
                             .desktop
@@ -688,6 +737,7 @@ impl App {
                             .filter(|icon| origins.contains_key(&icon.id))
                             .map(|icon| icon.path.clone())
                             .collect();
+
                         self.desktop.move_group(&origins, [0; 2]);
                         let paste = Paste::move_into(paths, folder);
                         self.start_file_operation(tr("Move Into Folder"), || paste.run());
@@ -699,16 +749,20 @@ impl App {
                 }
                 _ => {}
             }
+
             self.start_grace();
             self.set_hover(self.position.and_then(|at| self.hit(at)));
             return;
         }
+
         let Some(at) = self.position else {
             return;
         };
+
         if self.gesture.is_some() {
             return;
         }
+
         if let Some(menu) = &self.menu {
             if button == LEFT
                 && let Some(action) = menu.action(at)
@@ -717,8 +771,10 @@ impl App {
             } else {
                 self.dismiss_menu();
             }
+
             return;
         }
+
         let hit = self.hit(at);
         let control = self.modifier("Control");
         self.tooltip = false;
@@ -733,6 +789,7 @@ impl App {
             } else {
                 HashSet::new()
             };
+
             self.selected.clone_from(&original);
             self.gesture = Some(Gesture::Band {
                 start: at,
@@ -748,12 +805,14 @@ impl App {
                 self.selected.clear();
                 self.selected.insert(id);
             }
+
             if let Some(screen) = screen_for(at, &self.screens) {
                 let selected = self
                     .desktop
                     .icons
                     .iter()
                     .filter(|icon| self.selected.contains(&icon.id));
+
                 let local = selected.clone().all(|icon| !icon.drive);
                 let is_folder = selected.clone().any(|icon| icon.kind == "inode/directory");
                 self.menu = Some(Menu::new(
@@ -792,12 +851,14 @@ impl App {
                     if !self.selected.remove(&id) {
                         self.selected.insert(id);
                     }
+
                     self.last_click = None;
                 } else {
                     if !self.selected.contains(&id) {
                         self.selected.clear();
                         self.selected.insert(id);
                     }
+
                     let origins = self
                         .desktop
                         .icons
@@ -805,6 +866,7 @@ impl App {
                         .filter(|icon| self.selected.contains(&icon.id))
                         .map(|icon| (icon.id, icon.at))
                         .collect();
+
                     self.gesture = Some(Gesture::Press {
                         id,
                         start: at,
@@ -818,6 +880,7 @@ impl App {
         } else if button != MIDDLE {
             return;
         }
+
         self.start_grace();
     }
 
@@ -826,6 +889,7 @@ impl App {
         if self.menu.is_none() {
             self.cancel_cut();
         }
+
         self.dismiss_menu();
         self.selected.clear();
     }
@@ -852,6 +916,7 @@ impl App {
         if self.file_operation_busy() {
             return;
         }
+
         match self.clipboard.request(folder) {
             Ok(Some(paste)) => self.start_file_operation(tr("Paste"), || paste.run()),
             Err(error) => message(tr("Paste"), &error),
@@ -877,6 +942,7 @@ impl App {
             Some(Err(error)) => message(tr("Paste"), &error),
             None => {}
         }
+
         if let Some((title, transfer)) = &self.transfer {
             let title = *title;
             match transfer.try_recv() {
@@ -888,6 +954,7 @@ impl App {
                             self.save_positions_after_reload = true;
                         }
                     }
+
                     self.clipboard.finish(&result, self.input_serial);
                     self.reload_files = true;
                     self.dirty = true;
@@ -899,6 +966,7 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+
         if !self.file_operation_busy()
             && let Ok(paths) = self.delete_rx.try_recv()
         {
@@ -914,6 +982,7 @@ impl App {
                 return;
             }
         };
+
         self.reload_desktop(false);
         self.selected.clear();
         if let Some(icon) = self
@@ -926,6 +995,7 @@ impl App {
             self.selected.insert(icon.id);
             self.start_rename(&icon);
         }
+
         self.desktop.save(&self.config, &self.screens);
         self.dirty = true;
     }
@@ -936,8 +1006,10 @@ impl App {
                 menu.show_submenu(kind);
                 self.dirty = true;
             }
+
             return;
         }
+
         self.dismiss_menu();
         let icons: Vec<_> = self
             .desktop
@@ -946,6 +1018,7 @@ impl App {
             .filter(|icon| self.selected.contains(&icon.id))
             .cloned()
             .collect();
+
         match action {
             Action::Open => {
                 for icon in icons {
@@ -966,6 +1039,7 @@ impl App {
                     .filter(|icon| !icon.drive)
                     .map(|icon| icon.path)
                     .collect();
+
                 if !paths.is_empty() {
                     self.clipboard.set(
                         FileSelection {
@@ -1002,12 +1076,14 @@ impl App {
                 if icons.is_empty() || icons.iter().any(|icon| icon.drive) {
                     return;
                 }
+
                 let prompt = if icons.len() == 1 {
                     tr("Delete '{name}' permanently?").replace("{name}", &icons[0].name)
                 } else {
                     tr("Delete {count} selected items permanently?")
                         .replace("{count}", &icons.len().to_string())
                 };
+
                 let dialog = gtk::MessageDialog::new(
                     gtk::Window::NONE,
                     gtk::DialogFlags::empty(),
@@ -1015,6 +1091,7 @@ impl App {
                     gtk::ButtonsType::None,
                     &prompt,
                 );
+
                 dialog.add_buttons(&[
                     (tr("Cancel"), gtk::ResponseType::Cancel),
                     (tr("Delete Permanently"), gtk::ResponseType::Accept),
@@ -1026,6 +1103,7 @@ impl App {
                     if response == gtk::ResponseType::Accept {
                         let _ = tx.send(paths.clone());
                     }
+
                     dialog.close();
                 });
                 dialog.show_all();
@@ -1043,6 +1121,7 @@ impl App {
                             })
                             .and_then(|datetime| datetime.format("%c").ok())
                             .unwrap_or_default();
+
                         format!(
                             "{}\n{}\n{} · {} bytes\n{}",
                             icon.name,
@@ -1054,6 +1133,7 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n");
+
                 message(tr("Properties"), &details);
             }
             Action::Folder => {
@@ -1084,6 +1164,7 @@ impl App {
         ) else {
             return;
         };
+
         let area = self.icon_labels[&icon.id].edit_area(icon.at, tile.size[0]);
         self.rename = Some(Rename::new(icon, screen.id, area));
         self.set_hover(None);
@@ -1099,6 +1180,7 @@ impl App {
         let Some(map) = &self.keymap else {
             return;
         };
+
         let key = (key + 8).into();
         let symbol = map.key_get_one_sym(key);
         let ctrl = self.modifier("Control");
@@ -1140,6 +1222,7 @@ impl App {
         let Some(rename) = &self.rename else {
             return;
         };
+
         let name = &rename.entry.name;
         let source = &rename.path;
         if source
@@ -1149,10 +1232,12 @@ impl App {
             self.cancel_rename();
             return;
         }
+
         let valid = matches!(
             Path::new(name).components().next(),
             Some(std::path::Component::Normal(_))
         ) && !name.contains(['/', '\0']);
+
         let dest = source.with_file_name(name);
         let result = if valid {
             gio::File::for_path(source)
@@ -1166,6 +1251,7 @@ impl App {
         } else {
             Err(tr("Enter a single filename.").to_owned())
         };
+
         match result {
             Ok(()) => {
                 let source = self.rename.take().unwrap().path;
@@ -1188,6 +1274,7 @@ impl App {
                 rename.error = Some(error);
             }
         }
+
         self.dirty = true;
     }
 
@@ -1195,9 +1282,11 @@ impl App {
         let (Some(rename), Some(globals)) = (&mut self.rename, &self.globals) else {
             return Ok(());
         };
+
         let Some(output) = self.outputs.get(&rename.screen) else {
             return Ok(());
         };
+
         let Some(screen) = self
             .screens
             .iter()
@@ -1205,52 +1294,64 @@ impl App {
         else {
             return Ok(());
         };
+
         if rename.layer.is_none() {
             rename.layer = Some(LayerSurface::rename(&output.proxy, globals, queue)?);
         }
+
         let layer = rename.layer.as_mut().unwrap();
         if layer.size.contains(&0) {
             return Ok(());
         }
+
         let Some(error) = &rename.error else {
             if layer.tiles.remove(&TileKey::Rename).is_some() {
                 layer.surface.commit();
             }
+
             return Ok(());
         };
+
         let field = rename.area.bounds;
         let size = [
             field.size[0].max(200).min(screen.rect.size[0]),
             (self.config.ui_size * 3.0).ceil() as i32 + 6,
         ];
+
         let below = field.at[1] + field.size[1] + 4;
         let top = if below + size[1] <= screen.rect.at[1] + screen.rect.size[1] {
             below
         } else {
             field.at[1] - size[1] - 4
         };
+
         let rect = Rect {
             at: screen.rect.clamp([field.at[0], top], size),
             size,
         };
+
         let tile = layer
             .tiles
             .entry(TileKey::Rename)
             .or_insert_with(|| Tile::new(globals, &layer.surface, queue));
+
         let item = SceneTile {
             key: TileKey::Rename,
             rect,
             revision: rename.revision,
             state: 0,
         };
+
         let (changed, waiting) =
             tile.update(item, screen, output.scale(), globals, queue, |cr| {
                 paint::rename_error(cr, error, &self.config, rect.size)
             })?;
+
         self.waiting |= waiting;
         if changed {
             layer.surface.commit();
         }
+
         Ok(())
     }
 
@@ -1258,6 +1359,7 @@ impl App {
         let Some(globals) = &self.globals else {
             return Ok(());
         };
+
         self.dirty = false;
         self.waiting = false;
         let capture = self.gesture.is_some()
@@ -1270,32 +1372,39 @@ impl App {
                 .band_modifier
                 .is_some_and(|modifier| self.modifier(modifier))
             || self.grace.is_some();
+
         let animate = matches!(
             self.gesture,
             Some(Gesture::Drag { .. } | Gesture::Band { .. })
         );
+
         let drop_target = match &self.gesture {
             Some(Gesture::Drag {
                 folder: Some(id), ..
             }) => Some(*id),
             _ => None,
         };
+
         let panels = self.menu.as_ref().map(|menu| (menu.screen, menu.panels()));
         let tooltip = self
             .tooltip
             .then(|| self.hover.and_then(|id| self.desktop.get(id)))
             .flatten();
+
         for screen in &self.screens {
             let Some(output) = self.outputs.get_mut(&screen.id) else {
                 continue;
             };
+
             let scale = output.scale();
             let Some(layer) = output.layer.as_mut() else {
                 continue;
             };
+
             if animate && layer.pending_frame {
                 continue;
             }
+
             let mut scene = Vec::new();
             let mut input = Vec::new();
             let mut target_tile = None;
@@ -1305,22 +1414,26 @@ impl App {
                     size: screen.rect.size,
                 });
             }
+
             for (index, icon) in self.desktop.icons.iter().enumerate() {
                 let rect = icon.rect(&self.config);
                 let center = add(rect.at, rect.size.map(|v| v / 2));
                 if screen_for(center, &self.screens).map(|owner| owner.id) != Some(screen.id) {
                     continue;
                 }
+
                 let is_target = drop_target == Some(icon.id);
                 let state = if is_target || self.selected.contains(&icon.id) {
                     2
                 } else {
                     usize::from(self.hover == Some(icon.id))
                 };
+
                 let editing = self
                     .rename
                     .as_ref()
                     .is_some_and(|rename| rename.id == icon.id);
+
                 let tile = (
                     SceneTile {
                         key: TileKey::Icon(icon.id),
@@ -1332,17 +1445,20 @@ impl App {
                     },
                     Some(index),
                 );
+
                 if is_target {
                     target_tile = Some((tile, self.icon_labels[&icon.id].hit(icon.at)));
                 } else {
                     scene.push(tile);
                 }
+
                 if !capture {
                     let mut hit = self.icon_labels[&icon.id].hit(icon.at);
                     hit.at = sub(hit.at, screen.rect.at);
                     input.push(hit);
                 }
             }
+
             if let Some((tile, highlight)) = target_tile {
                 scene.push(tile);
                 scene.push((
@@ -1355,6 +1471,7 @@ impl App {
                     None,
                 ));
             }
+
             if let Some(Gesture::Band { start, end, .. }) = &self.gesture {
                 let band = Rect::between(*start, *end);
                 if screen.rect.intersects(band) {
@@ -1363,6 +1480,7 @@ impl App {
                         (band.at[i] + band.size[i]).min(screen.rect.at[i] + screen.rect.size[i])
                             - at[i]
                     });
+
                     scene.push((
                         SceneTile {
                             key: TileKey::Band,
@@ -1374,6 +1492,7 @@ impl App {
                     ));
                 }
             }
+
             if let Some(icon) = tooltip
                 && screen
                     .rect
@@ -1383,6 +1502,7 @@ impl App {
                     (self.config.ui_size * 25.0).ceil() as i32,
                     (self.config.ui_size * 4.6).ceil() as i32 + 10,
                 ];
+
                 scene.push((
                     SceneTile {
                         key: TileKey::Tooltip,
@@ -1398,6 +1518,7 @@ impl App {
                     None,
                 ));
             }
+
             if let Some((id, (main, submenu))) = &panels
                 && *id == screen.id
             {
@@ -1414,6 +1535,7 @@ impl App {
                     ));
                 }
             }
+
             let stack: Vec<_> = scene.iter().map(|(item, _)| item.key).collect();
             let restack = layer.stack != stack;
             if restack {
@@ -1421,22 +1543,26 @@ impl App {
                 layer.tiles.retain(|key, _| keys.contains(key));
                 layer.stack = stack;
             }
+
             let mut changed = restack;
             if input != layer.input {
                 globals.set_input(&layer.surface, queue, &input);
                 layer.input = input;
                 changed = true;
             }
+
             let mut under = layer.surface.clone();
             for (mut item, icon_index) in scene {
                 let tile = layer
                     .tiles
                     .entry(item.key)
                     .or_insert_with(|| Tile::new(globals, &layer.surface, queue));
+
                 if restack {
                     tile.sub.place_above(&under);
                     under = tile.surface.clone();
                 }
+
                 item.revision = item
                     .revision
                     .wrapping_add(self.artwork_revision.rotate_left(32));
@@ -1456,13 +1582,16 @@ impl App {
                 } else {
                     None
                 };
+
                 let editor = self
                     .rename
                     .as_ref()
                     .filter(|rename| icon.is_some_and(|icon| icon.id == rename.id));
+
                 if let Some(editor) = editor {
                     item.revision = item.revision.wrapping_add(editor.revision);
                 }
+
                 let (updated, waiting) =
                     tile.update(item, screen, scale, globals, queue, |cr| match item.key {
                         TileKey::Icon(_) => {
@@ -1491,6 +1620,7 @@ impl App {
                             } else {
                                 submenu.unwrap().1
                             };
+
                             menu::paint(cr, &self.config, panel)
                         }
                         TileKey::Rename => unreachable!("Rename is on its own layer"),
@@ -1499,17 +1629,21 @@ impl App {
                             paint::tooltip(cr, &icon.path, &self.config, item.rect.size)
                         }
                     })?;
+
                 changed |= updated;
                 self.waiting |= waiting;
             }
+
             if changed {
                 if animate && !layer.pending_frame {
                     layer.surface.frame(queue, screen.id);
                     layer.pending_frame = true;
                 }
+
                 layer.surface.commit();
             }
         }
+
         Ok(())
     }
 }
@@ -1521,12 +1655,14 @@ fn create_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
         } else {
             parent.join(format!("{name} ({suffix})"))
         };
+
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
+
     Err(io::Error::other(tr("Could not find a free folder name.")))
 }
 
@@ -1542,6 +1678,7 @@ fn open_with(path: &Path) {
         {
             message(tr("Open With…"), &error.to_string());
         }
+
         dialog.close();
     });
     dialog.show_all();
@@ -1566,11 +1703,13 @@ fn remove_paths(paths: Vec<PathBuf>, permanent: bool) -> PasteResult {
                 .trash(gio::Cancellable::NONE)
                 .map_err(|error| error.to_string())
         };
+
         match removal {
             Ok(()) => result.moved.push(path),
             Err(error) => result.errors.push(format!("{}: {error}", path.display())),
         }
     }
+
     result
 }
 
@@ -1582,6 +1721,7 @@ fn message(title: &str, text: &str) {
         gtk::ButtonsType::Close,
         text,
     );
+
     dialog.set_title(title);
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.show_all();
