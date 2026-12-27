@@ -1,0 +1,858 @@
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    fs, io,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use gtk::{gio, prelude::*};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, Placement, atomic_write};
+
+pub type Point = [i32; 2];
+
+pub fn add(a: Point, b: Point) -> Point {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+pub fn sub(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub at: Point,
+    pub size: Point,
+}
+
+impl Rect {
+    pub fn contains(self, point: Point) -> bool {
+        let end = add(self.at, self.size);
+        (self.at[0]..end[0]).contains(&point[0]) && (self.at[1]..end[1]).contains(&point[1])
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        (0..2).all(|i| {
+            self.at[i] < other.at[i] + other.size[i] && other.at[i] < self.at[i] + self.size[i]
+        })
+    }
+
+    pub fn clamp(self, point: Point, size: Point) -> Point {
+        std::array::from_fn(|i| {
+            point[i].clamp(self.at[i], self.at[i] + (self.size[i] - size[i]).max(0))
+        })
+    }
+
+    pub fn between(a: Point, b: Point) -> Self {
+        Self {
+            at: [a[0].min(b[0]), a[1].min(b[1])],
+            size: [(a[0] - b[0]).abs().max(1), (a[1] - b[1]).abs().max(1)],
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Screen {
+    pub id: u32,
+    pub name: String,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Position {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Point>,
+}
+
+impl Position {
+    fn import_grid_coordinates(&mut self, config: &Config) {
+        if self.local.is_none()
+            && self.monitor.is_some()
+            && let (Some(x), Some(y)) = (self.grid_x, self.grid_y)
+        {
+            let grid = [x, y].map(|value| value.clamp(-10000.0, 10000.0) as i32);
+            self.local = Some(std::array::from_fn(|i| {
+                config.legacy_grid.origin[i] + grid[i] * config.legacy_grid.spacing[i]
+            }));
+        }
+    }
+
+    fn resolve(&self, screens: &[Screen], config: &Config) -> Option<Point> {
+        if let Some(screen) = screens
+            .iter()
+            .find(|s| Some(&s.name) == self.monitor.as_ref())
+            && let Some(local) = self
+                .local
+                .filter(|p| p.iter().all(|v| v.abs_diff(0) <= 100_000))
+        {
+            return Some(sub(add(screen.rect.at, local), config.icon_offset()));
+        }
+        Some(sub(
+            [
+                self.x?.clamp(-100_000.0, 100_000.0) as i32,
+                self.y?.clamp(-100_000.0, 100_000.0) as i32,
+            ],
+            config.icon_offset(),
+        ))
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Drive {
+    pub device: String,
+    #[serde(default)]
+    pub mount_point: PathBuf,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone)]
+pub struct Icon {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: String,
+    pub at: Point,
+    pub modified: Option<SystemTime>,
+    pub length: u64,
+    pub symlink: bool,
+    pub readonly: bool,
+    pub launcher: Option<gio::DesktopAppInfo>,
+    pub drive: bool,
+    pub revision: u64,
+}
+
+impl Icon {
+    fn file(path: PathBuf) -> Option<Self> {
+        let link = path.symlink_metadata().ok()?;
+        let symlink = link.is_symlink();
+        let meta = path.metadata().unwrap_or(link);
+        let directory = meta.is_dir();
+        let launcher = (path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
+            && !directory)
+            .then(|| gio::DesktopAppInfo::from_filename(&path))
+            .flatten();
+        let name = launcher.as_ref().map_or_else(
+            || {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            |app| app.display_name().to_string(),
+        );
+        let kind = if directory {
+            "inode/directory".into()
+        } else if meta.is_file() {
+            gio::File::for_path(&path)
+                .query_info(
+                    "standard::content-type",
+                    gio::FileQueryInfoFlags::NONE,
+                    gio::Cancellable::NONE,
+                )
+                .ok()
+                .and_then(|info| info.content_type())
+                .map_or_else(
+                    || "application/octet-stream".into(),
+                    |kind| kind.to_string(),
+                )
+        } else {
+            "application/octet-stream".into()
+        };
+        Some(Self {
+            id: 0,
+            path,
+            name,
+            kind,
+            at: [0, 0],
+            modified: meta.modified().ok(),
+            length: meta.len(),
+            symlink,
+            readonly: meta.permissions().mode() & 0o222 == 0,
+            launcher,
+            drive: false,
+            revision: 0,
+        })
+    }
+
+    fn mounted(drive: &Drive) -> Self {
+        let name = if drive.label.is_empty() {
+            drive
+                .mount_point
+                .file_name()
+                .unwrap_or(drive.device.as_ref())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            drive.label.clone()
+        };
+        Self {
+            id: 0,
+            path: drive.mount_point.clone(),
+            name,
+            kind: "drive".into(),
+            at: [0, 0],
+            modified: None,
+            length: 0,
+            symlink: false,
+            readonly: false,
+            launcher: None,
+            drive: true,
+            revision: 0,
+        }
+    }
+
+    pub fn rect(&self, config: &Config) -> Rect {
+        Rect {
+            at: self.at,
+            size: config.tile_size(),
+        }
+    }
+
+    pub fn open(&self, config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(app) = &self.launcher {
+            app.launch(&[], gio::AppLaunchContext::NONE)?;
+        } else if self.drive
+            && let Some(opener) = &config.mount_opener
+        {
+            let mut args = gtk::glib::shell_parse_argv(opener)?.into_iter();
+            let command = args
+                .next()
+                .ok_or_else(|| io::Error::other("No file manager configured"))?;
+            spawn_command(command, args, &self.path)?;
+        } else {
+            open_path(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn open_path(path: &Path) -> Result<(), gtk::glib::Error> {
+    gio::AppInfo::launch_default_for_uri(
+        &gio::File::for_path(path).uri(),
+        gio::AppLaunchContext::NONE,
+    )
+}
+
+pub fn spawn_command(
+    command: std::ffi::OsString,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    path: &Path,
+) -> io::Result<()> {
+    let mut child = std::process::Command::new(command)
+        .args(args)
+        .arg(path)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Name,
+    Type,
+    Date,
+    Grid,
+}
+
+pub struct Desktop {
+    pub icons: Vec<Icon>,
+    pub drives: BTreeMap<String, Drive>,
+    positions: BTreeMap<String, Position>,
+    hidden: Option<bool>,
+    next_id: u64,
+}
+
+fn path_key(path: &Path) -> String {
+    // Keep ld-icons' path keys for UTF-8 filenames and retain distinct keys for other Linux filenames.
+    if let Some(text) = path.to_str() {
+        return text.into();
+    }
+    let mut key = String::from("\0");
+    use std::fmt::Write;
+    for byte in path.as_os_str().as_bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+fn view_state(config: &Config) -> PathBuf {
+    config.positions.with_extension("state.json")
+}
+
+fn read_view_state(path: &Path) -> io::Result<BTreeMap<String, bool>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+impl Desktop {
+    pub fn new(config: &Config) -> Self {
+        let positions = match fs::read(&config.positions) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+                    Ok(entries) => entries
+                        .into_iter()
+                        .filter_map(|(key, value)| {
+                            let mut position: Position = serde_json::from_value(value).ok()?;
+                            position.import_grid_coordinates(config);
+                            Some((key, position))
+                        })
+                        .collect(),
+                    Err(error) => {
+                        eprintln!("{}: {error}", config.positions.display());
+                        BTreeMap::new()
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                eprintln!("{}: {error}", config.positions.display());
+                BTreeMap::new()
+            }
+        };
+        let state_path = view_state(config);
+        let hidden = match read_view_state(&state_path) {
+            Ok(state) => state.get(&path_key(&config.desktop)).copied(),
+            Err(error) => {
+                eprintln!("{}: {error}", state_path.display());
+                None
+            }
+        };
+        Self {
+            icons: Vec::new(),
+            drives: BTreeMap::new(),
+            positions,
+            hidden,
+            next_id: 0,
+        }
+    }
+
+    pub fn show_hidden(&self, config: &Config) -> bool {
+        self.hidden.unwrap_or(config.hidden)
+    }
+
+    pub fn toggle_hidden(&mut self, config: &Config) -> io::Result<()> {
+        let value = !self.show_hidden(config);
+        let path = view_state(config);
+        let mut state = read_view_state(&path)?;
+        state.insert(path_key(&config.desktop), value);
+        let bytes = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
+        atomic_write(&path, &bytes)?;
+        self.hidden = Some(value);
+        Ok(())
+    }
+
+    pub fn reload(&mut self, config: &Config, screens: &[Screen], reflow: bool) {
+        if screens.is_empty() {
+            return;
+        }
+        let mut old: HashMap<_, _> = self
+            .icons
+            .drain(..)
+            .map(|icon| (icon.path.clone(), icon))
+            .collect();
+        let mut paths: Vec<_> = fs::read_dir(&config.desktop)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                self.show_hidden(config) || !entry.file_name().as_bytes().starts_with(b".")
+            })
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        self.icons = paths.into_iter().filter_map(Icon::file).collect();
+        let paths: HashSet<_> = self.icons.iter().map(|icon| icon.path.clone()).collect();
+        let mut seen = paths;
+        self.icons.extend(
+            self.drives
+                .values()
+                .filter(|drive| seen.insert(drive.mount_point.clone()))
+                .map(Icon::mounted),
+        );
+
+        let mut ordered = Vec::new();
+        let mut pending = Vec::new();
+        let size = config.tile_size();
+        for mut icon in self.icons.drain(..) {
+            let previous = old.remove(&icon.path);
+            if let Some(previous) = &previous {
+                icon.id = previous.id;
+                let new = (
+                    &icon.name,
+                    &icon.kind,
+                    icon.modified,
+                    icon.length,
+                    icon.symlink,
+                    icon.readonly,
+                    icon.drive,
+                );
+                let old = (
+                    &previous.name,
+                    &previous.kind,
+                    previous.modified,
+                    previous.length,
+                    previous.symlink,
+                    previous.readonly,
+                    previous.drive,
+                );
+                icon.revision = previous.revision + u64::from(new != old);
+            } else {
+                self.next_id += 1;
+                icon.id = self.next_id;
+            }
+            let saved = self
+                .positions
+                .get(&path_key(&icon.path))
+                .and_then(|pos| pos.resolve(screens, config));
+            let candidate = previous.filter(|_| !reflow).map(|icon| icon.at).or(saved);
+            if let Some(at) = candidate
+                && screens.iter().any(|s| s.rect.clamp(at, size) == at)
+            {
+                icon.at = at;
+                ordered.push(icon);
+            } else {
+                pending.push(icon);
+            }
+        }
+        let slots = slots(screens, config);
+        place_pending(&mut ordered, pending, &slots, config);
+        self.icons = ordered;
+    }
+
+    pub fn sort(&mut self, order: Sort, config: &Config, screens: &[Screen]) {
+        self.icons.sort_by(|a, b| {
+            match order {
+                Sort::Name => std::cmp::Ordering::Equal,
+                Sort::Type => type_order(&a.kind).cmp(&type_order(&b.kind)),
+                Sort::Date => b.modified.cmp(&a.modified),
+                Sort::Grid if config.grid.horizontal => [a.at[1], a.at[0]].cmp(&[b.at[1], b.at[0]]),
+                Sort::Grid => a.at.cmp(&b.at),
+            }
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
+        });
+        let pending = std::mem::take(&mut self.icons);
+        place_pending(&mut self.icons, pending, &slots(screens, config), config);
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Icon> {
+        self.icons.iter().find(|icon| icon.id == id)
+    }
+
+    pub fn rename_position(
+        &mut self,
+        source: &Path,
+        dest: &Path,
+        config: &Config,
+        screens: &[Screen],
+    ) {
+        let saved = self.positions.remove(&path_key(source));
+        let current = self
+            .icons
+            .iter()
+            .find(|icon| icon.path == source)
+            .map(|icon| Self::position(icon, config, screens));
+        if let Some(position) = current.or(saved) {
+            self.positions.insert(path_key(dest), position);
+        }
+    }
+
+    pub fn forget_position(&mut self, path: &Path) {
+        self.positions.remove(&path_key(path));
+    }
+
+    pub fn drop_group(
+        &mut self,
+        origins: &HashMap<u64, Point>,
+        anchor: u64,
+        config: &Config,
+        screens: &[Screen],
+    ) {
+        let Some(icon) = self.get(anchor) else {
+            return;
+        };
+        let size = config.tile_size();
+        let Some(screen) = screen_for(add(icon.at, size.map(|v| v / 2)), screens) else {
+            return;
+        };
+        let base = icon.at;
+        let offsets: Vec<_> = self
+            .icons
+            .iter()
+            .filter(|icon| origins.contains_key(&icon.id))
+            .map(|icon| sub(icon.at, base))
+            .collect();
+        let on_screen = |at| screens.iter().any(|s| s.rect.clamp(at, size) == at);
+        let fits = |anchor| offsets.iter().all(|offset| on_screen(add(anchor, *offset)));
+        let destination = match config.placement {
+            Placement::Grid => {
+                let grid = CellGrid::new(screen, config);
+                let target = grid.point(grid.nearest(base));
+                let occupied: Vec<_> = self
+                    .icons
+                    .iter()
+                    .filter(|icon| !origins.contains_key(&icon.id))
+                    .map(|icon| icon.rect(config))
+                    .collect();
+                nearest_slot(screens, config, target, |anchor| {
+                    fits(anchor)
+                        && (!config.avoid_overlap
+                            || offsets.iter().all(|offset| {
+                                let rect = Rect {
+                                    at: add(anchor, *offset),
+                                    size,
+                                };
+                                !occupied.iter().any(|other| rect.intersects(*other))
+                            }))
+                })
+            }
+            Placement::Free => {
+                let mut target = screen.rect.clamp(base, size);
+                if !fits(target) {
+                    let min = |axis| offsets.iter().map(|offset| offset[axis]).min().unwrap_or(0);
+                    let max = |axis| offsets.iter().map(|offset| offset[axis]).max().unwrap_or(0);
+                    let start = [min(0), min(1)];
+                    let footprint = add(sub([max(0), max(1)], start), size);
+                    target = sub(screen.rect.clamp(add(base, start), footprint), start);
+                }
+                fits(target).then_some(target)
+            }
+        };
+        if let Some(at) = destination {
+            let delta = sub(at, base);
+            for icon in self
+                .icons
+                .iter_mut()
+                .filter(|i| origins.contains_key(&i.id))
+            {
+                icon.at = add(icon.at, delta);
+            }
+        } else {
+            self.move_group(origins, [0, 0]);
+        }
+    }
+
+    pub fn move_group(&mut self, origins: &HashMap<u64, Point>, delta: Point) {
+        for icon in &mut self.icons {
+            if let Some(at) = origins.get(&icon.id) {
+                icon.at = add(*at, delta);
+            }
+        }
+    }
+
+    fn position(icon: &Icon, config: &Config, screens: &[Screen]) -> Position {
+        let screen = screen_for(add(icon.at, config.tile_size().map(|v| v / 2)), screens);
+        let graphic = add(icon.at, config.icon_offset());
+        Position {
+            x: Some(f64::from(graphic[0])),
+            y: Some(f64::from(graphic[1])),
+            monitor: screen.map(|s| s.name.clone()),
+            grid_x: None,
+            grid_y: None,
+            local: screen.map(|s| sub(graphic, s.rect.at)),
+        }
+    }
+
+    pub fn save(&mut self, config: &Config, screens: &[Screen]) {
+        for icon in self.icons.iter().filter(|icon| !icon.drive) {
+            self.positions
+                .insert(path_key(&icon.path), Self::position(icon, config, screens));
+        }
+        if let Err(error) = serde_json::to_vec_pretty(&self.positions)
+            .map_err(io::Error::other)
+            .and_then(|data| atomic_write(&config.positions, &data))
+        {
+            eprintln!("{}: {error}", config.positions.display());
+        }
+    }
+}
+
+pub fn screen_for(point: Point, screens: &[Screen]) -> Option<&Screen> {
+    screens.iter().find(|s| s.rect.contains(point)).or_else(|| {
+        screens
+            .iter()
+            .min_by_key(|s| distance(point, s.rect.clamp(point, [1, 1])))
+    })
+}
+
+fn distance(a: Point, b: Point) -> u32 {
+    a[0].abs_diff(b[0]).saturating_add(a[1].abs_diff(b[1]))
+}
+
+fn type_order(kind: &str) -> u8 {
+    match kind.split_once('/').map(|(group, _)| group) {
+        Some("inode") => 0,
+        Some("image") => 1,
+        Some("video") => 2,
+        Some("audio") => 3,
+        Some("text") => 4,
+        Some("application")
+            if kind.contains("zip") || kind.contains("tar") || kind.contains("compressed") =>
+        {
+            5
+        }
+        _ => 6,
+    }
+}
+
+struct CellGrid {
+    origin: Point,
+    step: Point,
+    last: Point,
+}
+
+impl CellGrid {
+    fn new(screen: &Screen, config: &Config) -> Self {
+        let size = config.tile_size();
+        let raw_origin = sub(config.grid.origin, config.icon_offset());
+        let end: Point = std::array::from_fn(|i| (screen.rect.size[i] - size[i]).max(0));
+        let start: Point = std::array::from_fn(|i| raw_origin[i].clamp(0, end[i]));
+        let step: Point = std::array::from_fn(|i| config.grid.spacing[i].max(size[i]));
+        Self {
+            origin: add(screen.rect.at, start),
+            step,
+            last: std::array::from_fn(|i| (end[i] - start[i]) / step[i]),
+        }
+    }
+
+    fn point(&self, cell: Point) -> Point {
+        std::array::from_fn(|i| self.origin[i] + cell[i] * self.step[i])
+    }
+
+    fn nearest(&self, point: Point) -> Point {
+        std::array::from_fn(|i| {
+            let value =
+                (f64::from(point[i] - self.origin[i]) / f64::from(self.step[i])).round() as i32;
+            value.clamp(0, self.last[i])
+        })
+    }
+}
+
+fn nearest_slot(
+    screens: &[Screen],
+    config: &Config,
+    target: Point,
+    valid: impl Fn(Point) -> bool,
+) -> Option<Point> {
+    // Visit cells in distance order with a fixed work limit for interactive drops.
+    const MAX_CELLS: usize = 4096;
+    let grids: Vec<_> = screens
+        .iter()
+        .map(|screen| CellGrid::new(screen, config))
+        .collect();
+    let mut queue = BinaryHeap::new();
+    let mut visited = HashSet::new();
+    for (index, grid) in grids.iter().enumerate() {
+        let cell = grid.nearest(target);
+        visited.insert((index, cell));
+        queue.push(Reverse((distance(grid.point(cell), target), index, cell)));
+    }
+    for _ in 0..MAX_CELLS {
+        let Reverse((_, index, cell)) = queue.pop()?;
+        let grid = &grids[index];
+        let point = grid.point(cell);
+        if valid(point) {
+            return Some(point);
+        }
+        for step in [[-1, 0], [1, 0], [0, -1], [0, 1]] {
+            let next = add(cell, step);
+            if (0..2).all(|i| (0..=grid.last[i]).contains(&next[i]))
+                && visited.insert((index, next))
+            {
+                queue.push(Reverse((distance(grid.point(next), target), index, next)));
+            }
+        }
+    }
+    None
+}
+
+fn slots(screens: &[Screen], config: &Config) -> Vec<Point> {
+    let mut points = Vec::new();
+    let mut overflow = Vec::new();
+    let (outer, inner) = if config.grid.horizontal {
+        (1, 0)
+    } else {
+        (0, 1)
+    };
+    for screen in screens {
+        let grid = CellGrid::new(screen, config);
+        for row in 0..=grid.last[outer] {
+            for col in 0..=grid.last[inner] {
+                let mut cell = [0; 2];
+                cell[outer] = row;
+                cell[inner] = col;
+                if config.grid.wrap > 0 && col >= config.grid.wrap {
+                    overflow.push(grid.point(cell));
+                } else {
+                    points.push(grid.point(cell));
+                }
+            }
+        }
+    }
+    points.extend(overflow);
+    points
+}
+
+fn place_pending(ordered: &mut Vec<Icon>, pending: Vec<Icon>, slots: &[Point], config: &Config) {
+    let size = config.tile_size();
+    let mut free = slots
+        .iter()
+        .copied()
+        .filter(|&at| {
+            !ordered
+                .iter()
+                .any(|icon| icon.rect(config).intersects(Rect { at, size }))
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    for mut icon in pending {
+        icon.at = free
+            .next()
+            .or_else(|| slots.last().copied())
+            .unwrap_or_default();
+        ordered.push(icon);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen() -> Screen {
+        Screen {
+            id: 0,
+            name: "test".into(),
+            rect: Rect {
+                at: [0, 0],
+                size: [3840, 2160],
+            },
+        }
+    }
+
+    #[test]
+    fn png_contents_are_recognized_for_thumbnail_selection() {
+        // Two RGB pixels in a valid PNG, with a filename that gives GIO no extension hint.
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x38, 0xe0, 0xa0, 0x70, 0xc0, 0x41, 0x01, 0x00, 0x09, 0x27, 0x02, 0x41,
+            0xc7, 0xbc, 0x1b, 0xdd, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+            0x60, 0x82,
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo");
+        fs::write(&path, png).unwrap();
+
+        assert_eq!(Icon::file(path).unwrap().kind, "image/png");
+    }
+
+    #[test]
+    fn automatic_and_drag_placement_share_the_same_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::load(Some(dir.path().join("missing.conf")), None, None);
+        config.grid.spacing = [1, 1];
+        config.grid.wrap = 1;
+        let screens = [screen()];
+        let points = slots(&screens, &config);
+        assert!(points.len() < 1000);
+        assert!(points.iter().any(|point| point[1] > points[0][1]));
+
+        let first = points[0];
+        let next = nearest_slot(&screens, &config, first, |at| at != first).unwrap();
+        assert!(points.contains(&next));
+        assert_eq!(
+            distance(first, next),
+            config.tile_size()[0].min(config.tile_size()[1]) as u32
+        );
+    }
+
+    #[test]
+    fn crowded_drop_search_stops_after_a_fixed_number_of_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::load(Some(dir.path().join("missing.conf")), None, None);
+        config.grid.spacing = [1, 1];
+        let mut large = screen();
+        large.rect.size = [65_535, 65_535];
+        let visited = std::cell::Cell::new(0);
+        assert!(
+            nearest_slot(&[large], &config, [50, 50], |_| {
+                visited.set(visited.get() + 1);
+                false
+            })
+            .is_none()
+        );
+        assert_eq!(visited.get(), 4096);
+    }
+
+    #[test]
+    fn hidden_state_is_per_directory_and_leaves_the_ini_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("ldirs.conf");
+        let positions = dir.path().join("positions.json");
+        fs::write(&ini, "[Behavior]\nshow_hidden_files=false\n").unwrap();
+        let config = |name| {
+            Config::load(
+                Some(ini.clone()),
+                Some(dir.path().join(name)),
+                Some(positions.clone()),
+            )
+        };
+        let first = config("first");
+        let second = config("second");
+        let mut desktop = Desktop::new(&first);
+        desktop.toggle_hidden(&first).unwrap();
+
+        assert!(Desktop::new(&first).show_hidden(&first));
+        assert!(!Desktop::new(&second).show_hidden(&second));
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            "[Behavior]\nshow_hidden_files=false\n"
+        );
+    }
+
+    #[test]
+    fn legacy_positions_are_resolved_using_the_old_snap_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("ldirs.conf");
+        let positions = dir.path().join("positions.json");
+        fs::write(
+            &ini,
+            "[Layout]\nspacing=150, 200\nsnap_grid_x=120\nsnap_origin_y=30\n",
+        )
+        .unwrap();
+        fs::write(
+            &positions,
+            br#"{"example":{"monitor":"test","grid_x":2,"grid_y":3}}"#,
+        )
+        .unwrap();
+        let config = Config::load(Some(ini), None, Some(positions));
+        let desktop = Desktop::new(&config);
+        assert_eq!(desktop.positions["example"].local, Some([290, 570]));
+        let actual = desktop.positions["example"]
+            .resolve(&[screen()], &config)
+            .unwrap();
+        assert_eq!(add(actual, config.icon_offset()), [290, 570]);
+    }
+}

@@ -1,0 +1,1607 @@
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, Read},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime},
+};
+
+use gtk::{gio, glib, prelude::*};
+use serde::Deserialize;
+use wayland_client::{
+    Proxy, QueueHandle,
+    protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface},
+};
+use wayland_protocols::{
+    wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
+    xdg::xdg_output::zv1::client::zxdg_output_manager_v1,
+};
+use xkbcommon::xkb;
+
+use crate::{
+    Args,
+    clipboard::{Clipboard, FileSelection, Paste, PasteResult},
+    config::Config,
+    desktop::{Desktop, Drive, Icon, Point, Rect, Screen, add, open_path, screen_for, sub},
+    i18n::tr,
+    menu::{self, Action, Menu},
+    paint,
+    rename::Rename,
+    surface::{Failure, Globals, LayerSurface, Output, SceneTile, Tile, TileKey},
+};
+
+pub const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
+const MIDDLE: u32 = 0x112;
+
+enum Gesture {
+    Press {
+        id: u64,
+        start: Point,
+        origins: HashMap<u64, Point>,
+    },
+    Drag {
+        id: u64,
+        start: Point,
+        origins: HashMap<u64, Point>,
+        folder: Option<u64>,
+    },
+    Band {
+        start: Point,
+        end: Point,
+        button: u32,
+        original: HashSet<u64>,
+    },
+}
+
+#[derive(Default)]
+struct Nsd {
+    socket: Option<UnixStream>,
+    pending: Vec<u8>,
+    next_attempt: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct NsdEvent {
+    action: String,
+    payload: Drive,
+}
+
+impl Nsd {
+    fn poll(&mut self, path: &Path, desktop: &mut Desktop) -> bool {
+        if self.socket.is_none() {
+            let now = Instant::now();
+            if self.next_attempt.is_some_and(|next| now < next) {
+                return false;
+            }
+            self.next_attempt = Some(now + Duration::from_secs(2));
+            self.socket = UnixStream::connect(path)
+                .ok()
+                .filter(|socket| socket.set_nonblocking(true).is_ok());
+        }
+        let Some(socket) = self.socket.as_mut() else {
+            return false;
+        };
+        let mut data = [0; 8192];
+        let count = match socket.read(&mut data) {
+            Ok(0) => {
+                self.socket = None;
+                self.pending.clear();
+                return false;
+            }
+            Ok(count) => count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return false;
+            }
+            Err(_) => {
+                self.socket = None;
+                self.pending.clear();
+                return false;
+            }
+        };
+        self.pending.extend_from_slice(&data[..count]);
+        let mut changed = false;
+        if let Some(last) = self.pending.iter().rposition(|b| *b == b'\n') {
+            let drained: Vec<_> = self.pending.drain(..=last).collect();
+            for line in drained.split(|b| *b == b'\n') {
+                let Ok(event) = serde_json::from_slice::<NsdEvent>(line) else {
+                    continue;
+                };
+                match event.action.as_str() {
+                    "mounted"
+                        if !event.payload.device.is_empty()
+                            && event.payload.mount_point.is_absolute() =>
+                    {
+                        desktop
+                            .drives
+                            .insert(event.payload.device.clone(), event.payload);
+                        changed = true;
+                    }
+                    "unmounted" => {
+                        changed |= desktop.drives.remove(&event.payload.device).is_some()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.pending.len() > 64 * 1024 {
+            self.pending.clear();
+            self.socket = None;
+        }
+        changed
+    }
+}
+
+pub struct App {
+    pub config: Config,
+    args: Args,
+    pub globals: Option<Globals>,
+    pub outputs: BTreeMap<u32, Output>,
+    pub xdg_output: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    pub cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pub seat: Option<(u32, wl_seat::WlSeat)>,
+    pub pointer: Option<wl_pointer::WlPointer>,
+    pub cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pub cursor_fallback: Option<(wl_surface::WlSurface, wayland_cursor::CursorImageBuffer)>,
+    pub keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub keymap: Option<xkb::State>,
+    pub clipboard: Clipboard,
+    pub input_serial: u32,
+    transfer: Option<(&'static str, mpsc::Receiver<PasteResult>)>,
+    save_positions_after_reload: bool,
+    pub keyboard_focused: bool,
+    pub reload_layout: bool,
+    pub dirty: bool,
+    pub waiting: bool,
+    pub pointer_screen: Option<u32>,
+    pub pointer_local: Point,
+    pub screens: Vec<Screen>,
+    desktop: Desktop,
+    icon_labels: HashMap<u64, paint::IconLabel>,
+    pub rename: Option<Rename>,
+    selected: HashSet<u64>,
+    hover: Option<u64>,
+    hover_until: Option<Instant>,
+    tooltip: bool,
+    position: Option<Point>,
+    gesture: Option<Gesture>,
+    last_click: Option<(u64, u32, Point)>,
+    grace: Option<Instant>,
+    menu: Option<Menu>,
+    menu_revision: u64,
+    artwork_revision: u64,
+    nsd: Nsd,
+    files_changed: Rc<Cell<bool>>,
+    reload_files: bool,
+    directory_watch: Option<gio::FileMonitor>,
+    config_stamp: Option<SystemTime>,
+    desktop_stamp: Option<SystemTime>,
+    next_check: Instant,
+    delete_tx: mpsc::Sender<Vec<PathBuf>>,
+    delete_rx: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+fn stamp(path: &Path) -> Option<SystemTime> {
+    path.metadata().and_then(|meta| meta.modified()).ok()
+}
+
+impl App {
+    pub fn new(config: Config, args: Args, clipboard: Clipboard) -> Self {
+        let desktop = Desktop::new(&config);
+        let (delete_tx, delete_rx) = mpsc::channel();
+        let mut app = Self {
+            config_stamp: stamp(&config.path),
+            desktop_stamp: stamp(&config.desktop),
+            config,
+            args,
+            globals: None,
+            outputs: BTreeMap::new(),
+            xdg_output: None,
+            cursor_manager: None,
+            seat: None,
+            pointer: None,
+            cursor: None,
+            cursor_fallback: None,
+            keyboard: None,
+            keymap: None,
+            clipboard,
+            input_serial: 0,
+            transfer: None,
+            save_positions_after_reload: false,
+            keyboard_focused: false,
+            reload_layout: true,
+            dirty: true,
+            waiting: false,
+            pointer_screen: None,
+            pointer_local: [0; 2],
+            screens: Vec::new(),
+            desktop,
+            icon_labels: HashMap::new(),
+            rename: None,
+            selected: HashSet::new(),
+            hover: None,
+            hover_until: None,
+            tooltip: false,
+            position: None,
+            gesture: None,
+            last_click: None,
+            grace: None,
+            menu: None,
+            menu_revision: 0,
+            artwork_revision: 0,
+            nsd: Nsd::default(),
+            files_changed: Rc::new(Cell::new(false)),
+            reload_files: true,
+            directory_watch: None,
+            next_check: Instant::now(),
+            delete_tx,
+            delete_rx,
+        };
+        app.watch_directory();
+        app
+    }
+
+    fn watch_directory(&mut self) {
+        self.directory_watch = gio::File::for_path(&self.config.desktop)
+            .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            .ok();
+        if let Some(watch) = &self.directory_watch {
+            let changed = self.files_changed.clone();
+            watch.connect_changed(move |_, _, _, _| changed.set(true));
+        }
+    }
+
+    pub fn sync_outputs(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
+        let Some(globals) = self.globals.as_ref() else {
+            return Ok(());
+        };
+        for (&id, output) in &mut self.outputs {
+            if output.ext.is_none()
+                && let Some(manager) = &self.xdg_output
+            {
+                output.ext = Some(manager.get_xdg_output(&output.proxy, queue, id));
+            }
+            if !output.closed && output.layer.is_none() {
+                output.layer = Some(LayerSurface::new(
+                    id,
+                    &output.proxy,
+                    globals,
+                    self.config.layer,
+                    queue,
+                )?);
+            }
+        }
+        if self.cursor.is_none()
+            && let (Some(manager), Some(pointer)) = (&self.cursor_manager, &self.pointer)
+        {
+            self.cursor = Some(manager.get_pointer(pointer, queue, ()));
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
+        self.sync_outputs(queue)?;
+        self.clipboard
+            .set_seat(self.seat.as_ref().map(|(_, seat)| seat));
+        self.poll_file_operations();
+        let now = Instant::now();
+        if now >= self.next_check && self.gesture.is_none() {
+            self.next_check = now + Duration::from_secs(1);
+            let config_stamp = stamp(&self.config.path);
+            if config_stamp != self.config_stamp {
+                self.config_stamp = config_stamp;
+                self.apply_config(self.args.config());
+            }
+            let desktop_stamp = stamp(&self.config.desktop);
+            if self.desktop_stamp != desktop_stamp {
+                self.desktop_stamp = desktop_stamp;
+                self.reload_files = true;
+                if self.directory_watch.is_none() || desktop_stamp.is_none() {
+                    self.watch_directory();
+                }
+            }
+        }
+        if let Some(path) = &self.config.nsd {
+            self.reload_files |= self.nsd.poll(path, &mut self.desktop);
+        }
+        self.reload_files |= self.files_changed.replace(false);
+        if self.reload_layout {
+            self.cancel_gesture();
+            self.cancel_rename();
+            self.screens = self
+                .outputs
+                .iter()
+                .filter_map(|(&id, output)| output.screen(id))
+                .collect();
+            self.screens.sort_by_key(|s| (s.rect.at, s.name.clone()));
+            if !self.screens.is_empty() {
+                self.reload_desktop(true);
+                self.reload_files = false;
+            }
+            self.reload_layout = false;
+            self.dirty = true;
+        }
+        if self.reload_files && self.gesture.is_none() && !self.screens.is_empty() {
+            self.reload_desktop(false);
+            self.reload_files = false;
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.selected.retain(|id| self.desktop.get(*id).is_some());
+            if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
+                self.set_hover(None);
+            }
+        }
+        if self.grace.is_some_and(|until| now >= until) {
+            self.grace = None;
+            self.dirty = true;
+        }
+        if self.hover_until.is_some_and(|until| now >= until) {
+            self.hover_until = None;
+            self.tooltip = self.hover.is_some() && self.gesture.is_none() && self.menu.is_none();
+            self.dirty |= self.tooltip;
+        }
+        if self.dirty {
+            self.render(queue)?;
+            self.render_rename(queue)?;
+        }
+        Ok(())
+    }
+
+    fn apply_config(&mut self, config: Config) {
+        if config == self.config {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.config, config);
+        let directory_changed = self.config.desktop != previous.desktop;
+        let positions_changed = self.config.positions != previous.positions;
+        let hidden_changed =
+            self.desktop.show_hidden(&self.config) != self.desktop.show_hidden(&previous);
+        let geometry_changed = self.config.geometry_changed(&previous);
+        let layer_changed = self.config.layer != previous.layer;
+        let label_changed = self.config.label_font != previous.label_font
+            || self.config.label_size != previous.label_size
+            || self.config.ui_font != previous.ui_font;
+        let appearance_changed = label_changed
+            || self.config.icon_size != previous.icon_size
+            || self.config.emblems != previous.emblems
+            || self.config.label_bg != previous.label_bg
+            || self.config.hover_bg != previous.hover_bg
+            || self.config.selection_bg != previous.selection_bg
+            || self.config.text != previous.text
+            || self.config.tooltip_bg != previous.tooltip_bg
+            || self.config.ui_size != previous.ui_size;
+
+        if self.config.nsd != previous.nsd {
+            self.nsd = Nsd::default();
+            self.desktop.drives.clear();
+            self.reload_files = true;
+        }
+        if directory_changed || positions_changed {
+            let mut desktop = Desktop::new(&self.config);
+            desktop.drives = std::mem::take(&mut self.desktop.drives);
+            self.desktop = desktop;
+            self.selected.clear();
+            self.set_hover(None);
+            self.last_click = None;
+            self.icon_labels.clear();
+            self.save_positions_after_reload = false;
+            self.dismiss_menu();
+            self.watch_directory();
+            self.desktop_stamp = stamp(&self.config.desktop);
+        }
+        if layer_changed {
+            for output in self.outputs.values_mut() {
+                if let Some(layer) = &output.layer {
+                    if layer.role.version() >= 2 {
+                        layer.role.set_layer(self.config.layer);
+                        layer.surface.commit();
+                    } else {
+                        output.layer.take();
+                    }
+                }
+            }
+        }
+        self.reload_layout |= directory_changed || positions_changed || geometry_changed;
+        self.reload_files |= hidden_changed;
+        if label_changed && !self.reload_layout {
+            self.measure_labels();
+        }
+        if self.config.ui_size != previous.ui_size {
+            self.dismiss_menu();
+        }
+        if appearance_changed || directory_changed || positions_changed {
+            self.artwork_revision = self.artwork_revision.wrapping_add(1);
+        }
+        if self.config.tooltip_delay != previous.tooltip_delay {
+            self.tooltip = false;
+            self.hover_until = self.hover.and_then(|_| {
+                self.config
+                    .tooltip_delay
+                    .map(|delay| Instant::now() + delay)
+            });
+        }
+        if self.config.selection_grace != previous.selection_grace {
+            self.grace = None;
+        }
+        self.dirty = true;
+    }
+
+    fn modifier(&self, name: &str) -> bool {
+        self.keymap
+            .as_ref()
+            .is_some_and(|state| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE))
+    }
+
+    fn band_modifier(&self) -> bool {
+        self.config
+            .band_modifier
+            .is_none_or(|modifier| self.modifier(modifier))
+    }
+
+    fn start_grace(&mut self) {
+        let needs_grace = !self.keyboard_focused || self.config.band_modifier.is_none();
+        self.grace = (needs_grace && !self.config.selection_grace.is_zero())
+            .then(|| Instant::now() + self.config.selection_grace);
+        self.dirty = true;
+    }
+
+    fn set_hover(&mut self, id: Option<u64>) {
+        if self.hover != id {
+            self.hover = id;
+            self.tooltip = false;
+            self.hover_until = id.and_then(|_| {
+                self.config
+                    .tooltip_delay
+                    .map(|delay| Instant::now() + delay)
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn reload_desktop(&mut self, reflow: bool) {
+        self.desktop.reload(&self.config, &self.screens, reflow);
+        self.measure_labels();
+        if self.save_positions_after_reload {
+            self.desktop.save(&self.config, &self.screens);
+            self.save_positions_after_reload = false;
+        }
+    }
+
+    fn measure_labels(&mut self) {
+        self.icon_labels = paint::measure_labels(self.desktop.icons.iter(), &self.config).collect();
+        if let Some(rename) = &mut self.rename {
+            if let Some(icon) = self.desktop.get(rename.id) {
+                rename.area =
+                    self.icon_labels[&icon.id].edit_area(icon.at, self.config.tile_size()[0]);
+            } else {
+                self.cancel_rename();
+            }
+        }
+    }
+
+    fn hit(&self, at: Point) -> Option<u64> {
+        self.desktop
+            .icons
+            .iter()
+            .rev()
+            .find(|icon| self.icon_labels[&icon.id].hit(icon.at).contains(at))
+            .map(|icon| icon.id)
+    }
+
+    pub fn motion(&mut self, local: Point) {
+        self.pointer_local = local;
+        let Some(screen) = self
+            .screens
+            .iter()
+            .find(|screen| Some(screen.id) == self.pointer_screen)
+        else {
+            return;
+        };
+        let at = add(screen.rect.at, local);
+        if self.position == Some(at) {
+            return;
+        }
+        self.position = Some(at);
+        if self.rename.is_some() {
+            return;
+        }
+        if let Some(menu) = &mut self.menu {
+            self.dirty |= menu.motion(at);
+            return;
+        }
+        if let Some(Gesture::Press { start, .. }) = &self.gesture
+            && sub(at, *start).iter().any(|v| v.abs_diff(0) >= 5)
+            && let Some(Gesture::Press { id, start, origins }) = self.gesture.take()
+        {
+            self.gesture = Some(Gesture::Drag {
+                id,
+                start,
+                origins,
+                folder: None,
+            });
+            self.set_hover(None);
+            self.last_click = None;
+        }
+        let folder_target = match &self.gesture {
+            Some(Gesture::Drag { origins, .. }) => self.folder_at(at, origins),
+            _ => None,
+        };
+        match &mut self.gesture {
+            Some(Gesture::Drag {
+                start,
+                origins,
+                folder,
+                ..
+            }) => {
+                *folder = folder_target;
+                self.desktop.move_group(origins, sub(at, *start));
+                self.dirty = true;
+            }
+            Some(Gesture::Band {
+                start,
+                end,
+                original,
+                ..
+            }) => {
+                *end = at;
+                let rect = Rect::between(*start, *end);
+                self.selected.clone_from(original);
+                self.selected.extend(
+                    self.desktop
+                        .icons
+                        .iter()
+                        .filter(|icon| rect.intersects(self.icon_labels[&icon.id].hit(icon.at)))
+                        .map(|icon| icon.id),
+                );
+                self.dirty = true;
+            }
+            Some(Gesture::Press { .. }) => {}
+            None => {
+                self.set_hover(self.hit(at));
+                if self.hover.is_some() && !self.tooltip {
+                    self.hover_until = self
+                        .config
+                        .tooltip_delay
+                        .map(|delay| Instant::now() + delay);
+                }
+            }
+        }
+    }
+
+    fn folder_at(&self, at: Point, origins: &HashMap<u64, Point>) -> Option<u64> {
+        if self.file_operation_busy()
+            || self
+                .desktop
+                .icons
+                .iter()
+                .any(|icon| icon.drive && origins.contains_key(&icon.id))
+        {
+            return None;
+        }
+        self.desktop
+            .icons
+            .iter()
+            .rev()
+            .find(|icon| {
+                !origins.contains_key(&icon.id)
+                    && icon.kind == "inode/directory"
+                    && self.icon_labels[&icon.id].hit(icon.at).contains(at)
+            })
+            .map(|icon| icon.id)
+    }
+
+    pub fn leave(&mut self) {
+        self.pointer_screen = None;
+        self.position = None;
+        if let Some(Gesture::Drag { folder, .. }) = &mut self.gesture
+            && folder.take().is_some()
+        {
+            self.dirty = true;
+        }
+        self.set_hover(None);
+    }
+
+    pub fn cancel_gesture(&mut self) {
+        match self.gesture.take() {
+            Some(Gesture::Drag { origins, .. }) => self.desktop.move_group(&origins, [0; 2]),
+            Some(Gesture::Band { original, .. }) => self.selected = original,
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    pub fn button(&mut self, button: u32, pressed: bool, timestamp: u32) {
+        if self.args.verbose {
+            eprintln!(
+                "pointer {button:#x} {} {:?}",
+                if pressed { "down" } else { "up" },
+                self.position
+            );
+        }
+        let shift = self.modifier("Shift");
+        if let Some(rename) = &mut self.rename {
+            if pressed {
+                if let Some(at) = self
+                    .position
+                    .filter(|at| button == LEFT && rename.area.bounds.contains(*at))
+                {
+                    let index =
+                        paint::entry_index(rename, &self.config, sub(at, rename.area.bounds.at));
+                    rename.entry.place_cursor(index, shift);
+                    rename.changed();
+                    self.dirty = true;
+                } else {
+                    self.cancel_rename();
+                }
+            }
+            return;
+        }
+        if !pressed {
+            let matches_button = match &self.gesture {
+                Some(Gesture::Band { button: start, .. }) => button == *start,
+                Some(_) => button == LEFT,
+                None => false,
+            };
+            if !matches_button {
+                return;
+            }
+            match self.gesture.take() {
+                Some(Gesture::Press { id, start, .. }) => {
+                    if self.last_click.is_some_and(|(previous, time, at)| {
+                        previous == id
+                            && timestamp.wrapping_sub(time) <= self.config.double_click_ms
+                            && (0..2).all(|i| {
+                                at[i].abs_diff(start[i]) <= self.config.double_click_distance
+                            })
+                    }) {
+                        self.last_click = None;
+                        if let Some(icon) = self.desktop.get(id)
+                            && let Err(error) = icon.open(&self.config)
+                        {
+                            message(tr("Open"), &error.to_string());
+                        }
+                    } else {
+                        self.last_click = Some((id, timestamp, start));
+                    }
+                }
+                Some(Gesture::Drag { id, origins, .. }) => {
+                    let target = self
+                        .position
+                        .and_then(|at| self.folder_at(at, &origins))
+                        .and_then(|folder| self.desktop.get(folder))
+                        .map(|icon| icon.path.clone());
+                    if let Some(folder) = target {
+                        let paths = self
+                            .desktop
+                            .icons
+                            .iter()
+                            .filter(|icon| origins.contains_key(&icon.id))
+                            .map(|icon| icon.path.clone())
+                            .collect();
+                        self.desktop.move_group(&origins, [0; 2]);
+                        let paste = Paste::move_into(paths, folder);
+                        self.start_file_operation(tr("Move Into Folder"), || paste.run());
+                    } else {
+                        self.desktop
+                            .drop_group(&origins, id, &self.config, &self.screens);
+                        self.desktop.save(&self.config, &self.screens);
+                    }
+                }
+                _ => {}
+            }
+            self.start_grace();
+            self.set_hover(self.position.and_then(|at| self.hit(at)));
+            return;
+        }
+        let Some(at) = self.position else {
+            return;
+        };
+        if self.gesture.is_some() {
+            return;
+        }
+        if let Some(menu) = &self.menu {
+            if button == LEFT
+                && let Some(action) = menu.action(at)
+            {
+                self.menu_action(action);
+            } else {
+                self.dismiss_menu();
+            }
+            return;
+        }
+        let hit = self.hit(at);
+        let control = self.modifier("Control");
+        self.tooltip = false;
+        self.hover_until = None;
+        if hit.is_none()
+            && button != RIGHT
+            && button == self.config.band_button
+            && (self.band_modifier() || (!self.keyboard_focused && self.grace.is_some()))
+        {
+            let original = if control {
+                self.selected.clone()
+            } else {
+                HashSet::new()
+            };
+            self.selected.clone_from(&original);
+            self.gesture = Some(Gesture::Band {
+                start: at,
+                end: at,
+                button,
+                original,
+            });
+            self.last_click = None;
+        } else if button == RIGHT {
+            if let Some(id) = hit
+                && !self.selected.contains(&id)
+            {
+                self.selected.clear();
+                self.selected.insert(id);
+            }
+            if let Some(screen) = screen_for(at, &self.screens) {
+                let selected = self
+                    .desktop
+                    .icons
+                    .iter()
+                    .filter(|icon| self.selected.contains(&icon.id));
+                let local = selected.clone().all(|icon| !icon.drive);
+                let is_folder = selected.clone().any(|icon| icon.kind == "inode/directory");
+                self.menu = Some(Menu::new(
+                    screen,
+                    at,
+                    menu::Options {
+                        clicked_item: hit.is_some(),
+                        can_open_with: self.selected.len() == 1
+                            && selected.clone().any(|icon| {
+                                !icon.drive
+                                    && icon.launcher.is_none()
+                                    && icon.kind != "inode/directory"
+                            }),
+                        selected: self.selected.len(),
+                        local,
+                        clipboard_has_files: self.clipboard.has_files(),
+                        can_cancel_cut: self.can_cancel_cut(),
+                        folder_selected: self.selected.len() == 1 && is_folder,
+                        show_hidden: self.desktop.show_hidden(&self.config),
+                        keyboard_shortcuts: self.keyboard_focused
+                            || (self.keyboard.is_some()
+                                && self
+                                    .outputs
+                                    .get(&screen.id)
+                                    .and_then(|output| output.layer.as_ref())
+                                    .is_some_and(|layer| layer.role.version() >= 4)),
+                        scale: self.outputs.get(&screen.id).map_or(120, Output::scale),
+                    },
+                    &self.config,
+                ));
+                self.menu_revision = self.menu_revision.wrapping_add(1);
+            }
+        } else if button == LEFT {
+            if let Some(id) = hit {
+                if control {
+                    if !self.selected.remove(&id) {
+                        self.selected.insert(id);
+                    }
+                    self.last_click = None;
+                } else {
+                    if !self.selected.contains(&id) {
+                        self.selected.clear();
+                        self.selected.insert(id);
+                    }
+                    let origins = self
+                        .desktop
+                        .icons
+                        .iter()
+                        .filter(|icon| self.selected.contains(&icon.id))
+                        .map(|icon| (icon.id, icon.at))
+                        .collect();
+                    self.gesture = Some(Gesture::Press {
+                        id,
+                        start: at,
+                        origins,
+                    });
+                }
+            } else {
+                self.selected.clear();
+                self.last_click = None;
+            }
+        } else if button != MIDDLE {
+            return;
+        }
+        self.start_grace();
+    }
+
+    pub fn escape(&mut self) {
+        self.cancel_gesture();
+        if self.menu.is_none() {
+            self.cancel_cut();
+        }
+        self.dismiss_menu();
+        self.selected.clear();
+    }
+
+    fn dismiss_menu(&mut self) {
+        self.dirty |= self.menu.take().is_some();
+    }
+
+    fn can_cancel_cut(&self) -> bool {
+        self.transfer.is_none() && self.clipboard.has_cut()
+    }
+
+    fn cancel_cut(&mut self) {
+        if self.can_cancel_cut() {
+            self.dirty |= self.clipboard.cancel_cut(self.input_serial);
+        }
+    }
+
+    fn file_operation_busy(&self) -> bool {
+        self.transfer.is_some() || self.clipboard.is_receiving()
+    }
+
+    fn paste(&mut self, folder: PathBuf) {
+        if self.file_operation_busy() {
+            return;
+        }
+        match self.clipboard.request(folder) {
+            Ok(Some(paste)) => self.start_file_operation(tr("Paste"), || paste.run()),
+            Err(error) => message(tr("Paste"), &error),
+            Ok(None) => {}
+        }
+    }
+
+    fn start_file_operation(
+        &mut self,
+        title: &'static str,
+        run: impl FnOnce() -> PasteResult + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(run());
+        });
+        self.transfer = Some((title, receiver));
+    }
+
+    fn poll_file_operations(&mut self) {
+        match self.clipboard.poll() {
+            Some(Ok(paste)) => self.start_file_operation(tr("Paste"), || paste.run()),
+            Some(Err(error)) => message(tr("Paste"), &error),
+            None => {}
+        }
+        if let Some((title, transfer)) = &self.transfer {
+            let title = *title;
+            match transfer.try_recv() {
+                Ok(result) => {
+                    self.transfer = None;
+                    for path in &result.moved {
+                        if path.parent() == Some(self.config.desktop.as_path()) {
+                            self.desktop.forget_position(path);
+                            self.save_positions_after_reload = true;
+                        }
+                    }
+                    self.clipboard.finish(&result, self.input_serial);
+                    self.reload_files = true;
+                    self.dirty = true;
+                    if !result.errors.is_empty() {
+                        message(title, &result.errors.join("\n"));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.transfer = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.file_operation_busy()
+            && let Ok(paths) = self.delete_rx.try_recv()
+        {
+            self.start_file_operation(tr("Delete Permanently"), || remove_paths(paths, true));
+        }
+    }
+
+    fn new_folder(&mut self) {
+        let path = match create_folder(&self.config.desktop, tr("New Folder")) {
+            Ok(path) => path,
+            Err(error) => {
+                message(tr("New Folder"), &error.to_string());
+                return;
+            }
+        };
+        self.reload_desktop(false);
+        self.selected.clear();
+        if let Some(icon) = self
+            .desktop
+            .icons
+            .iter()
+            .find(|icon| icon.path == path)
+            .cloned()
+        {
+            self.selected.insert(icon.id);
+            self.start_rename(&icon);
+        }
+        self.desktop.save(&self.config, &self.screens);
+        self.dirty = true;
+    }
+
+    fn menu_action(&mut self, action: Action) {
+        if let Action::Submenu(kind) = action {
+            if let Some(menu) = &mut self.menu {
+                menu.show_submenu(kind);
+                self.dirty = true;
+            }
+            return;
+        }
+        self.dismiss_menu();
+        let icons: Vec<_> = self
+            .desktop
+            .icons
+            .iter()
+            .filter(|icon| self.selected.contains(&icon.id))
+            .cloned()
+            .collect();
+        match action {
+            Action::Open => {
+                for icon in icons {
+                    if let Err(error) = icon.open(&self.config) {
+                        message(tr("Open"), &format!("{}: {error}", icon.path.display()));
+                    }
+                }
+            }
+            Action::OpenWith => {
+                if let [icon] = icons.as_slice() {
+                    open_with(&icon.path);
+                }
+            }
+            Action::NewFolder => self.new_folder(),
+            Action::Cut | Action::Copy => {
+                let paths: Vec<_> = icons
+                    .into_iter()
+                    .filter(|icon| !icon.drive)
+                    .map(|icon| icon.path)
+                    .collect();
+                if !paths.is_empty() {
+                    self.clipboard.set(
+                        FileSelection {
+                            cut: matches!(action, Action::Cut),
+                            paths,
+                        },
+                        self.input_serial,
+                    );
+                    self.dirty = true;
+                }
+            }
+            Action::Paste => self.paste(self.config.desktop.clone()),
+            Action::PasteInto => {
+                if let Some(folder) = icons.first().filter(|icon| icon.kind == "inode/directory") {
+                    self.paste(folder.path.clone());
+                }
+            }
+            Action::CancelCut => self.cancel_cut(),
+            Action::Rename => {
+                if let Some(icon) = icons.first().filter(|icon| !icon.drive) {
+                    self.start_rename(icon);
+                }
+            }
+            Action::Trash => {
+                if !icons.is_empty()
+                    && icons.iter().all(|icon| !icon.drive)
+                    && !self.file_operation_busy()
+                {
+                    let paths = icons.into_iter().map(|icon| icon.path).collect();
+                    self.start_file_operation(tr("Move to Trash"), || remove_paths(paths, false));
+                }
+            }
+            Action::Delete => {
+                if icons.is_empty() || icons.iter().any(|icon| icon.drive) {
+                    return;
+                }
+                let prompt = if icons.len() == 1 {
+                    tr("Delete '{name}' permanently?").replace("{name}", &icons[0].name)
+                } else {
+                    tr("Delete {count} selected items permanently?")
+                        .replace("{count}", &icons.len().to_string())
+                };
+                let dialog = gtk::MessageDialog::new(
+                    gtk::Window::NONE,
+                    gtk::DialogFlags::empty(),
+                    gtk::MessageType::Question,
+                    gtk::ButtonsType::None,
+                    &prompt,
+                );
+                dialog.add_buttons(&[
+                    (tr("Cancel"), gtk::ResponseType::Cancel),
+                    (tr("Delete Permanently"), gtk::ResponseType::Accept),
+                ]);
+                dialog.set_default_response(gtk::ResponseType::Cancel);
+                let paths: Vec<_> = icons.into_iter().map(|icon| icon.path).collect();
+                let tx = self.delete_tx.clone();
+                dialog.connect_response(move |dialog, response| {
+                    if response == gtk::ResponseType::Accept {
+                        let _ = tx.send(paths.clone());
+                    }
+                    dialog.close();
+                });
+                dialog.show_all();
+                dialog.present();
+            }
+            Action::Properties => {
+                let details = icons
+                    .iter()
+                    .map(|icon| {
+                        let modified = icon
+                            .modified
+                            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .and_then(|time| {
+                                glib::DateTime::from_unix_local(time.as_secs() as i64).ok()
+                            })
+                            .and_then(|datetime| datetime.format("%c").ok())
+                            .unwrap_or_default();
+                        format!(
+                            "{}\n{}\n{} · {} bytes\n{}",
+                            icon.name,
+                            icon.path.display(),
+                            icon.kind,
+                            icon.length,
+                            modified
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                message(tr("Properties"), &details);
+            }
+            Action::Folder => {
+                if let Err(error) = open_path(&self.config.desktop) {
+                    message(tr("Open Desktop Folder"), &error.to_string());
+                }
+            }
+            Action::Sort(order) => {
+                self.desktop.sort(order, &self.config, &self.screens);
+                self.desktop.save(&self.config, &self.screens);
+            }
+            Action::Hidden => {
+                if let Err(error) = self.desktop.toggle_hidden(&self.config) {
+                    message(tr("Show Hidden Files"), &error.to_string());
+                } else {
+                    self.reload_files = true;
+                }
+            }
+            Action::Submenu(_) => {}
+        }
+    }
+
+    fn start_rename(&mut self, icon: &Icon) {
+        let tile = icon.rect(&self.config);
+        let Some(screen) = screen_for(
+            add(tile.at, tile.size.map(|value| value / 2)),
+            &self.screens,
+        ) else {
+            return;
+        };
+        let area = self.icon_labels[&icon.id].edit_area(icon.at, tile.size[0]);
+        self.rename = Some(Rename::new(icon, screen.id, area));
+        self.set_hover(None);
+        self.last_click = None;
+        self.dirty = true;
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.dirty |= self.rename.take().is_some();
+    }
+
+    pub fn key_pressed(&mut self, key: u32) {
+        let Some(map) = &self.keymap else {
+            return;
+        };
+        let key = (key + 8).into();
+        let symbol = map.key_get_one_sym(key);
+        let ctrl = self.modifier("Control");
+        let shift = self.modifier("Shift");
+        if self.rename.is_some() {
+            match symbol {
+                xkb::Keysym::Escape => self.cancel_rename(),
+                xkb::Keysym::Return | xkb::Keysym::KP_Enter => self.commit_rename(),
+                _ => {
+                    let typed = map.key_get_utf8(key);
+                    let rename = self.rename.as_mut().unwrap();
+                    if rename.key(symbol, typed, ctrl, shift) {
+                        rename.changed();
+                        self.dirty = true;
+                    }
+                }
+            }
+        } else {
+            match symbol {
+                xkb::Keysym::Escape => self.escape(),
+                xkb::Keysym::x | xkb::Keysym::X if ctrl => self.menu_action(Action::Cut),
+                xkb::Keysym::c | xkb::Keysym::C if ctrl => self.menu_action(Action::Copy),
+                xkb::Keysym::v | xkb::Keysym::V if ctrl => self.menu_action(Action::Paste),
+                xkb::Keysym::n | xkb::Keysym::N if ctrl && shift => {
+                    self.menu_action(Action::NewFolder)
+                }
+                xkb::Keysym::Delete | xkb::Keysym::KP_Delete if !self.selected.is_empty() => {
+                    self.menu_action(if shift { Action::Delete } else { Action::Trash });
+                }
+                xkb::Keysym::F2 if self.selected.len() == 1 => {
+                    self.menu_action(Action::Rename);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(rename) = &self.rename else {
+            return;
+        };
+        let name = &rename.entry.name;
+        let source = &rename.path;
+        if source
+            .file_name()
+            .is_some_and(|original| original.to_string_lossy() == name.as_str())
+        {
+            self.cancel_rename();
+            return;
+        }
+        let valid = matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        ) && !name.contains(['/', '\0']);
+        let dest = source.with_file_name(name);
+        let result = if valid {
+            gio::File::for_path(source)
+                .move_(
+                    &gio::File::for_path(&dest),
+                    gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+                    gio::Cancellable::NONE,
+                    None,
+                )
+                .map_err(|error| error.to_string())
+        } else {
+            Err(tr("Enter a single filename.").to_owned())
+        };
+        match result {
+            Ok(()) => {
+                let source = self.rename.take().unwrap().path;
+                self.desktop
+                    .rename_position(&source, &dest, &self.config, &self.screens);
+                self.reload_desktop(false);
+                self.selected.clear();
+                self.selected.extend(
+                    self.desktop
+                        .icons
+                        .iter()
+                        .filter(|icon| icon.path == dest)
+                        .map(|icon| icon.id),
+                );
+                self.desktop.save(&self.config, &self.screens);
+            }
+            Err(error) => {
+                let rename = self.rename.as_mut().unwrap();
+                rename.changed();
+                rename.error = Some(error);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn render_rename(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
+        let (Some(rename), Some(globals)) = (&mut self.rename, &self.globals) else {
+            return Ok(());
+        };
+        let Some(output) = self.outputs.get(&rename.screen) else {
+            return Ok(());
+        };
+        let Some(screen) = self
+            .screens
+            .iter()
+            .find(|screen| screen.id == rename.screen)
+        else {
+            return Ok(());
+        };
+        if rename.layer.is_none() {
+            rename.layer = Some(LayerSurface::rename(&output.proxy, globals, queue)?);
+        }
+        let layer = rename.layer.as_mut().unwrap();
+        if layer.size.contains(&0) {
+            return Ok(());
+        }
+        let Some(error) = &rename.error else {
+            if layer.tiles.remove(&TileKey::Rename).is_some() {
+                layer.surface.commit();
+            }
+            return Ok(());
+        };
+        let field = rename.area.bounds;
+        let size = [
+            field.size[0].max(200).min(screen.rect.size[0]),
+            (self.config.ui_size * 3.0).ceil() as i32 + 6,
+        ];
+        let below = field.at[1] + field.size[1] + 4;
+        let top = if below + size[1] <= screen.rect.at[1] + screen.rect.size[1] {
+            below
+        } else {
+            field.at[1] - size[1] - 4
+        };
+        let rect = Rect {
+            at: screen.rect.clamp([field.at[0], top], size),
+            size,
+        };
+        let tile = layer
+            .tiles
+            .entry(TileKey::Rename)
+            .or_insert_with(|| Tile::new(globals, &layer.surface, queue));
+        let item = SceneTile {
+            key: TileKey::Rename,
+            rect,
+            revision: rename.revision,
+            state: 0,
+        };
+        let (changed, waiting) =
+            tile.update(item, screen, output.scale(), globals, queue, |cr| {
+                paint::rename_error(cr, error, &self.config, rect.size)
+            })?;
+        self.waiting |= waiting;
+        if changed {
+            layer.surface.commit();
+        }
+        Ok(())
+    }
+
+    pub fn render(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
+        let Some(globals) = &self.globals else {
+            return Ok(());
+        };
+        self.dirty = false;
+        self.waiting = false;
+        let capture = self.gesture.is_some()
+            || self.menu.is_some()
+            || self.rename.is_some()
+            || self.clipboard.has_files()
+            || (self.desktop.icons.is_empty() && self.desktop_stamp.is_some())
+            || self
+                .config
+                .band_modifier
+                .is_some_and(|modifier| self.modifier(modifier))
+            || self.grace.is_some();
+        let animate = matches!(
+            self.gesture,
+            Some(Gesture::Drag { .. } | Gesture::Band { .. })
+        );
+        let drop_target = match &self.gesture {
+            Some(Gesture::Drag {
+                folder: Some(id), ..
+            }) => Some(*id),
+            _ => None,
+        };
+        let panels = self.menu.as_ref().map(|menu| (menu.screen, menu.panels()));
+        let tooltip = self
+            .tooltip
+            .then(|| self.hover.and_then(|id| self.desktop.get(id)))
+            .flatten();
+        for screen in &self.screens {
+            let Some(output) = self.outputs.get_mut(&screen.id) else {
+                continue;
+            };
+            let scale = output.scale();
+            let Some(layer) = output.layer.as_mut() else {
+                continue;
+            };
+            if animate && layer.pending_frame {
+                continue;
+            }
+            let mut scene = Vec::new();
+            let mut input = Vec::new();
+            let mut target_tile = None;
+            if capture {
+                input.push(Rect {
+                    at: [0; 2],
+                    size: screen.rect.size,
+                });
+            }
+            for (index, icon) in self.desktop.icons.iter().enumerate() {
+                let rect = icon.rect(&self.config);
+                let center = add(rect.at, rect.size.map(|v| v / 2));
+                if screen_for(center, &self.screens).map(|owner| owner.id) != Some(screen.id) {
+                    continue;
+                }
+                let is_target = drop_target == Some(icon.id);
+                let state = if is_target || self.selected.contains(&icon.id) {
+                    2
+                } else {
+                    usize::from(self.hover == Some(icon.id))
+                };
+                let editing = self
+                    .rename
+                    .as_ref()
+                    .is_some_and(|rename| rename.id == icon.id);
+                let tile = (
+                    SceneTile {
+                        key: TileKey::Icon(icon.id),
+                        rect,
+                        revision: icon.revision,
+                        state: state
+                            + 3 * usize::from(editing)
+                            + 6 * usize::from(self.clipboard.is_cut(&icon.path)),
+                    },
+                    Some(index),
+                );
+                if is_target {
+                    target_tile = Some((tile, self.icon_labels[&icon.id].hit(icon.at)));
+                } else {
+                    scene.push(tile);
+                }
+                if !capture {
+                    let mut hit = self.icon_labels[&icon.id].hit(icon.at);
+                    hit.at = sub(hit.at, screen.rect.at);
+                    input.push(hit);
+                }
+            }
+            if let Some((tile, highlight)) = target_tile {
+                scene.push(tile);
+                scene.push((
+                    SceneTile {
+                        key: TileKey::DropTarget,
+                        rect: highlight,
+                        revision: 0,
+                        state: 0,
+                    },
+                    None,
+                ));
+            }
+            if let Some(Gesture::Band { start, end, .. }) = &self.gesture {
+                let band = Rect::between(*start, *end);
+                if screen.rect.intersects(band) {
+                    let at = std::array::from_fn(|i| band.at[i].max(screen.rect.at[i]));
+                    let size = std::array::from_fn(|i| {
+                        (band.at[i] + band.size[i]).min(screen.rect.at[i] + screen.rect.size[i])
+                            - at[i]
+                    });
+                    scene.push((
+                        SceneTile {
+                            key: TileKey::Band,
+                            rect: Rect { at, size },
+                            revision: 0,
+                            state: 0,
+                        },
+                        None,
+                    ));
+                }
+            }
+            if let Some(icon) = tooltip
+                && screen
+                    .rect
+                    .contains(add(icon.at, self.config.tile_size().map(|v| v / 2)))
+            {
+                let size = [
+                    (self.config.ui_size * 25.0).ceil() as i32,
+                    (self.config.ui_size * 4.6).ceil() as i32 + 10,
+                ];
+                scene.push((
+                    SceneTile {
+                        key: TileKey::Tooltip,
+                        rect: Rect {
+                            at: screen
+                                .rect
+                                .clamp(add(icon.at, [0, self.config.tile_size()[1] + 4]), size),
+                            size,
+                        },
+                        revision: icon.id,
+                        state: 0,
+                    },
+                    None,
+                ));
+            }
+            if let Some((id, (main, submenu))) = &panels
+                && *id == screen.id
+            {
+                let child = submenu.map(|(kind, panel)| (TileKey::Submenu(kind), panel));
+                for (key, panel) in std::iter::once((TileKey::Menu, *main)).chain(child) {
+                    scene.push((
+                        SceneTile {
+                            key,
+                            rect: panel.rect,
+                            revision: self.menu_revision,
+                            state: panel.focused.map_or(0, |row| row + 1),
+                        },
+                        None,
+                    ));
+                }
+            }
+            let stack: Vec<_> = scene.iter().map(|(item, _)| item.key).collect();
+            let restack = layer.stack != stack;
+            if restack {
+                let keys: HashSet<_> = stack.iter().copied().collect();
+                layer.tiles.retain(|key, _| keys.contains(key));
+                layer.stack = stack;
+            }
+            let mut changed = restack;
+            if input != layer.input {
+                globals.set_input(&layer.surface, queue, &input);
+                layer.input = input;
+                changed = true;
+            }
+            let mut under = layer.surface.clone();
+            for (mut item, icon_index) in scene {
+                let tile = layer
+                    .tiles
+                    .entry(item.key)
+                    .or_insert_with(|| Tile::new(globals, &layer.surface, queue));
+                if restack {
+                    tile.sub.place_above(&under);
+                    under = tile.surface.clone();
+                }
+                item.revision = item
+                    .revision
+                    .wrapping_add(self.artwork_revision.rotate_left(32));
+                let mut images = None;
+                let icon = if let Some(index) = icon_index {
+                    let icon = &self.desktop.icons[index];
+                    let cut = item.state >= 6;
+                    images = Some(tile.images(item.revision, scale, cut, |integer| {
+                        let icon_image = paint::load_icon(icon, self.config.icon_size, integer);
+                        let emblem = paint::load_emblem(icon, &self.config, integer);
+                        (
+                            paint::icon_tint(icon_image, cut),
+                            paint::icon_tint(emblem, cut),
+                        )
+                    }));
+                    Some(icon)
+                } else {
+                    None
+                };
+                let editor = self
+                    .rename
+                    .as_ref()
+                    .filter(|rename| icon.is_some_and(|icon| icon.id == rename.id));
+                if let Some(editor) = editor {
+                    item.revision = item.revision.wrapping_add(editor.revision);
+                }
+                let (updated, waiting) =
+                    tile.update(item, screen, scale, globals, queue, |cr| match item.key {
+                        TileKey::Icon(_) => {
+                            let (image, emblem) = images.as_ref().unwrap();
+                            paint::icon(
+                                cr,
+                                icon.unwrap(),
+                                &self.icon_labels[&icon.unwrap().id],
+                                &self.config,
+                                paint::IconAppearance {
+                                    state: item.state % 3,
+                                    cut: item.state >= 6,
+                                    editor: editor.map(|rename| &rename.entry),
+                                },
+                                (image, emblem),
+                            )
+                        }
+                        TileKey::DropTarget => {
+                            paint::drop_target(cr, item.rect.size, self.config.selection_bg)
+                        }
+                        TileKey::Band => paint::fill(cr, [0; 2], [1; 2], [0.15, 0.48, 0.90, 0.30]),
+                        TileKey::Menu | TileKey::Submenu(_) => {
+                            let (_, (main, submenu)) = panels.as_ref().unwrap();
+                            let panel = if item.key == TileKey::Menu {
+                                *main
+                            } else {
+                                submenu.unwrap().1
+                            };
+                            menu::paint(cr, &self.config, panel)
+                        }
+                        TileKey::Rename => unreachable!("Rename is on its own layer"),
+                        TileKey::Tooltip => {
+                            let icon = tooltip.unwrap();
+                            paint::tooltip(cr, &icon.path, &self.config, item.rect.size)
+                        }
+                    })?;
+                changed |= updated;
+                self.waiting |= waiting;
+            }
+            if changed {
+                if animate && !layer.pending_frame {
+                    layer.surface.frame(queue, screen.id);
+                    layer.pending_frame = true;
+                }
+                layer.surface.commit();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn create_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    for suffix in 1..1000 {
+        let path = if suffix == 1 {
+            parent.join(name)
+        } else {
+            parent.join(format!("{name} ({suffix})"))
+        };
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(tr("Could not find a free folder name.")))
+}
+
+fn open_with(path: &Path) {
+    let file = gio::File::for_path(path);
+    let dialog = gtk::AppChooserDialog::new(gtk::Window::NONE, gtk::DialogFlags::empty(), &file);
+    dialog.set_title(tr("Open With…"));
+    dialog.set_heading("");
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Ok
+            && let Some(app) = dialog.app_info()
+            && let Err(error) = app.launch(std::slice::from_ref(&file), gio::AppLaunchContext::NONE)
+        {
+            message(tr("Open With…"), &error.to_string());
+        }
+        dialog.close();
+    });
+    dialog.show_all();
+    dialog.present();
+}
+
+fn remove_paths(paths: Vec<PathBuf>, permanent: bool) -> PasteResult {
+    let mut result = PasteResult::default();
+    for path in paths {
+        let removal = if permanent {
+            path.symlink_metadata()
+                .and_then(|meta| {
+                    if meta.is_dir() {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    }
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            gio::File::for_path(&path)
+                .trash(gio::Cancellable::NONE)
+                .map_err(|error| error.to_string())
+        };
+        match removal {
+            Ok(()) => result.moved.push(path),
+            Err(error) => result.errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    result
+}
+
+fn message(title: &str, text: &str) {
+    let dialog = gtk::MessageDialog::new(
+        gtk::Window::NONE,
+        gtk::DialogFlags::empty(),
+        gtk::MessageType::Info,
+        gtk::ButtonsType::Close,
+        text,
+    );
+    dialog.set_title(title);
+    dialog.connect_response(|dialog, _| dialog.close());
+    dialog.show_all();
+    dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_folder_uses_a_free_name_without_touching_existing_items() {
+        let desktop = tempfile::tempdir().unwrap();
+        let existing = desktop.path().join("New Folder");
+        fs::write(&existing, "existing file").unwrap();
+        fs::create_dir(desktop.path().join("New Folder (2)")).unwrap();
+
+        let created = create_folder(desktop.path(), "New Folder").unwrap();
+        assert_eq!(created, desktop.path().join("New Folder (3)"));
+        assert!(created.is_dir());
+        assert_eq!(fs::read_to_string(existing).unwrap(), "existing file");
+    }
+}
