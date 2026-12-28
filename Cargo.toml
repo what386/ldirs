@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/what386/ldirs"
 description = "Desktop icons for Wayland layer-shell compositors"
-exclude = [".github", "scripts/", "ld-icons/"]
+exclude = [".github", "scripts/"]
 
 [dependencies]
 cairo-rs = "0.22"

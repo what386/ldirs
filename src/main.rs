@@ -4,6 +4,7 @@ mod app;
 mod clipboard;
 mod config;
 mod desktop;
+mod drives;
 mod i18n;
 mod menu;
 mod paint;

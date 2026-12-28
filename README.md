@@ -31,10 +31,14 @@ To start it automatically, add `ldirs` to your compositor's startup commands. In
 Create the config directory if it does not already exist.
 
 ```sh
-mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ldicons"
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ldirs"
 ```
 
-Save your settings as `ldicons.conf` in that directory. Here is an example with larger filenames and tooltips turned off.
+Save your settings as `ldirs.conf` in that directory. `ldirs` also saves icon positions there in `icon_positions.json` by default. Use `--conf` or `--pos` to specify different paths.
+
+Copy [example.conf](example.conf) to get every supported setting with its default.
+
+Here is an example with larger filenames and tooltips turned off.
 
 ```ini
 [Appearance]
@@ -49,7 +53,6 @@ tooltip_delay_ms = off
 
 - Add `directory = ~/Projects` under `[Desktop]` to always show a different folder.
 - Add `placement = free` under `[Layout]` to place icons anywhere on the desktop.
-- If you already use ld-icons, keep your existing config and icon positions in the `ldicons` config directory. Use `--conf` or `--pos` if you keep them elsewhere.
 
 ## Use the desktop
 
@@ -62,14 +65,18 @@ tooltip_delay_ms = off
 - **Cut or copy** from the right-click menu. Right-click empty space for **Paste** or **Cancel**, or right-click a folder for **Paste Into**.
 - **Show hidden files** from **More → Show Hidden Files** in the right-click menu.
 
-## Optional mount icons
+## Mounted drives
 
-If you already run nsd, set its socket path in your config.
+`ldirs` shows mounted filesystems under `/media`, `/mnt`, `/run/media/$USER`, and visible paths beneath your home directory. Icons update when filesystems are mounted or unmounted. Double-click a drive icon to open its mount point in your default file manager.
+
+To hide drive icons, add this setting to `ldirs.conf`.
 
 ```ini
-[Nsd]
-socket_path = /tmp/nsd.sock
+[Drives]
+enabled = false
 ```
+
+To use a different file manager for drives, set `file_manager` under `[Drives]`, for example `file_manager = thunar --new-window`.
 
 ## License
 

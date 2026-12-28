@@ -11,7 +11,10 @@ use gio_unix::DesktopAppInfo;
 use gtk::{gio, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Placement, atomic_write};
+use crate::{
+    config::{Config, Placement, atomic_write},
+    drives::Drive,
+};
 
 pub type Point = [i32; 2];
 
@@ -64,34 +67,16 @@ pub struct Screen {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Position {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    y: Option<f64>,
+    x: f64,
+    y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    grid_x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    grid_y: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local: Option<Point>,
 }
 
 impl Position {
-    fn import_grid_coordinates(&mut self, config: &Config) {
-        if self.local.is_none()
-            && self.monitor.is_some()
-            && let (Some(x), Some(y)) = (self.grid_x, self.grid_y)
-        {
-            let grid = [x, y].map(|value| value.clamp(-10000.0, 10000.0) as i32);
-            self.local = Some(std::array::from_fn(|i| {
-                config.legacy_grid.origin[i] + grid[i] * config.legacy_grid.spacing[i]
-            }));
-        }
-    }
-
-    fn resolve(&self, screens: &[Screen], config: &Config) -> Option<Point> {
+    fn resolve(&self, screens: &[Screen], config: &Config) -> Point {
         if let Some(screen) = screens
             .iter()
             .find(|s| Some(&s.name) == self.monitor.as_ref())
@@ -99,26 +84,17 @@ impl Position {
                 .local
                 .filter(|p| p.iter().all(|v| v.abs_diff(0) <= 100_000))
         {
-            return Some(sub(add(screen.rect.at, local), config.icon_offset()));
+            return sub(add(screen.rect.at, local), config.icon_offset());
         }
 
-        Some(sub(
+        sub(
             [
-                self.x?.clamp(-100_000.0, 100_000.0) as i32,
-                self.y?.clamp(-100_000.0, 100_000.0) as i32,
+                self.x.clamp(-100_000.0, 100_000.0) as i32,
+                self.y.clamp(-100_000.0, 100_000.0) as i32,
             ],
             config.icon_offset(),
-        ))
+        )
     }
-}
-
-#[derive(Clone, Deserialize)]
-pub struct Drive {
-    pub device: String,
-    #[serde(default)]
-    pub mount_point: PathBuf,
-    #[serde(default)]
-    pub label: String,
 }
 
 #[derive(Clone)]
@@ -196,16 +172,12 @@ impl Icon {
     }
 
     fn mounted(drive: &Drive) -> Self {
-        let name = if drive.label.is_empty() {
-            drive
-                .mount_point
-                .file_name()
-                .unwrap_or(drive.device.as_ref())
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            drive.label.clone()
-        };
+        let name = drive
+            .mount_point
+            .file_name()
+            .unwrap_or(drive.mount_point.as_os_str())
+            .to_string_lossy()
+            .into_owned();
 
         Self {
             id: 0,
@@ -216,7 +188,7 @@ impl Icon {
             modified: None,
             length: 0,
             symlink: false,
-            readonly: false,
+            readonly: drive.readonly,
             launcher: None,
             drive: true,
             revision: 0,
@@ -257,7 +229,7 @@ pub fn open_path(path: &Path) -> Result<(), gtk::glib::Error> {
     )
 }
 
-pub fn spawn_command(
+fn spawn_command(
     command: std::ffi::OsString,
     args: impl IntoIterator<Item = std::ffi::OsString>,
     path: &Path,
@@ -283,14 +255,13 @@ pub enum Sort {
 
 pub struct Desktop {
     pub icons: Vec<Icon>,
-    pub drives: BTreeMap<String, Drive>,
+    pub drives: Vec<Drive>,
     positions: BTreeMap<String, Position>,
     hidden: Option<bool>,
     next_id: u64,
 }
 
 fn path_key(path: &Path) -> String {
-    // Keep ld-icons' path keys for UTF-8 filenames and retain distinct keys for other Linux filenames.
     if let Some(text) = path.to_str() {
         return text.into();
     }
@@ -323,11 +294,7 @@ impl Desktop {
                 match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
                     Ok(entries) => entries
                         .into_iter()
-                        .filter_map(|(key, value)| {
-                            let mut position: Position = serde_json::from_value(value).ok()?;
-                            position.import_grid_coordinates(config);
-                            Some((key, position))
-                        })
+                        .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
                         .collect(),
                     Err(error) => {
                         eprintln!("{}: {error}", config.positions.display());
@@ -353,7 +320,7 @@ impl Desktop {
 
         Self {
             icons: Vec::new(),
-            drives: BTreeMap::new(),
+            drives: Vec::new(),
             positions,
             hidden,
             next_id: 0,
@@ -397,15 +364,13 @@ impl Desktop {
             .collect();
 
         paths.sort();
-        self.icons = paths.into_iter().filter_map(Icon::file).collect();
-        let paths: HashSet<_> = self.icons.iter().map(|icon| icon.path.clone()).collect();
-        let mut seen = paths;
-        self.icons.extend(
-            self.drives
-                .values()
-                .filter(|drive| seen.insert(drive.mount_point.clone()))
-                .map(Icon::mounted),
-        );
+        let mounted: HashSet<_> = self.drives.iter().map(|drive| &drive.mount_point).collect();
+        self.icons = paths
+            .into_iter()
+            .filter(|path| !mounted.contains(path))
+            .filter_map(Icon::file)
+            .collect();
+        self.icons.extend(self.drives.iter().map(Icon::mounted));
 
         let mut ordered = Vec::new();
         let mut pending = Vec::new();
@@ -443,7 +408,7 @@ impl Desktop {
             let saved = self
                 .positions
                 .get(&path_key(&icon.path))
-                .and_then(|pos| pos.resolve(screens, config));
+                .map(|pos| pos.resolve(screens, config));
 
             let candidate = previous.filter(|_| !reflow).map(|icon| icon.at).or(saved);
             if let Some(at) = candidate
@@ -543,15 +508,13 @@ impl Desktop {
 
                 nearest_slot(screens, config, target, |anchor| {
                     fits(anchor)
-                        && (!config.avoid_overlap
-                            || offsets.iter().all(|offset| {
-                                let rect = Rect {
-                                    at: add(anchor, *offset),
-                                    size,
-                                };
-
-                                !occupied.iter().any(|other| rect.intersects(*other))
-                            }))
+                        && offsets.iter().all(|offset| {
+                            let rect = Rect {
+                                at: add(anchor, *offset),
+                                size,
+                            };
+                            !occupied.iter().any(|other| rect.intersects(*other))
+                        })
                 })
             }
             Placement::Free => {
@@ -594,11 +557,9 @@ impl Desktop {
         let screen = screen_for(add(icon.at, config.tile_size().map(|v| v / 2)), screens);
         let graphic = add(icon.at, config.icon_offset());
         Position {
-            x: Some(f64::from(graphic[0])),
-            y: Some(f64::from(graphic[1])),
+            x: f64::from(graphic[0]),
+            y: f64::from(graphic[1]),
             monitor: screen.map(|s| s.name.clone()),
-            grid_x: None,
-            grid_y: None,
             local: screen.map(|s| sub(graphic, s.rect.at)),
         }
     }
@@ -874,27 +835,37 @@ mod tests {
     }
 
     #[test]
-    fn legacy_positions_are_resolved_using_the_old_snap_grid() {
+    fn mounted_drive_replaces_its_directory_icon_until_unmounted() {
         let dir = tempfile::tempdir().unwrap();
-        let ini = dir.path().join("ldirs.conf");
-        let positions = dir.path().join("positions.json");
-        fs::write(
-            &ini,
-            "[Layout]\nspacing=150, 200\nsnap_grid_x=120\nsnap_origin_y=30\n",
-        )
-        .unwrap();
-        fs::write(
-            &positions,
-            br#"{"example":{"monitor":"test","grid_x":2,"grid_y":3}}"#,
-        )
-        .unwrap();
-        let config = Config::load(Some(ini), None, Some(positions));
-        let desktop = Desktop::new(&config);
-        assert_eq!(desktop.positions["example"].local, Some([290, 570]));
-        let actual = desktop.positions["example"]
-            .resolve(&[screen()], &config)
-            .unwrap();
+        let mount_point = dir.path().join("External drive");
+        fs::create_dir(&mount_point).unwrap();
+        let config = Config::load(
+            Some(dir.path().join("missing.conf")),
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().join("positions.json")),
+        );
+        let mut desktop = Desktop::new(&config);
+        let screens = [screen()];
+        desktop.drives.push(Drive {
+            mount_point: mount_point.clone(),
+            readonly: true,
+        });
+        desktop.reload(&config, &screens, false);
+        let [icon] = desktop.icons.as_slice() else {
+            panic!("expected a single drive icon");
+        };
+        assert_eq!(icon.name, "External drive");
+        assert_eq!(icon.path, mount_point);
+        assert!(icon.drive && icon.readonly);
+        let id = icon.id;
 
-        assert_eq!(add(actual, config.icon_offset()), [290, 570]);
+        desktop.drives.clear();
+        desktop.reload(&config, &screens, false);
+        let [icon] = desktop.icons.as_slice() else {
+            panic!("expected a single directory icon");
+        };
+        assert_eq!(icon.id, id);
+        assert_eq!(icon.kind, "inode/directory");
+        assert!(!icon.drive);
     }
 }

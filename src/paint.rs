@@ -459,7 +459,7 @@ pub fn icon(
 
     if let Some(entry) = editor {
         let area = label.edit_area([0; 2], config.tile_size()[0]);
-        return edit_text(cr, &layout, entry, area, shade(config.text[state]));
+        return edit_text(cr, &layout, entry, area, shade(config.text));
     }
 
     for line in &label.lines {
@@ -472,7 +472,7 @@ pub fn icon(
             f64::from(y + 1),
             [0.0, 0.0, 0.0, 0.9],
         );
-        text(cr, &layout, x.into(), y.into(), shade(config.text[state]));
+        text(cr, &layout, x.into(), y.into(), shade(config.text));
     }
 
     Ok(())

@@ -40,13 +40,11 @@ pub struct Config {
     pub label_bg: Color,
     pub hover_bg: Color,
     pub selection_bg: Color,
-    pub text: [Color; 3],
+    pub text: Color,
     pub tooltip_bg: Color,
     pub emblems: Option<PathBuf>,
     pub grid: Grid,
-    pub legacy_grid: Grid,
     pub placement: Placement,
-    pub avoid_overlap: bool,
     pub hidden: bool,
     pub double_click_ms: u32,
     pub double_click_distance: u32,
@@ -55,7 +53,7 @@ pub struct Config {
     pub band_modifier: Option<&'static str>,
     pub selection_grace: Duration,
     pub layer: Layer,
-    pub nsd: Option<PathBuf>,
+    pub show_drives: bool,
     pub mount_opener: Option<String>,
     pub path: PathBuf,
 }
@@ -157,8 +155,8 @@ impl Config {
         desktop: Option<PathBuf>,
         positions: Option<PathBuf>,
     ) -> Self {
-        let config_dir = config_home().join("ldicons");
-        let path = path.unwrap_or_else(|| config_dir.join("ldicons.conf"));
+        let config_dir = config_home().join("ldirs");
+        let path = path.unwrap_or_else(|| config_dir.join("ldirs.conf"));
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let mut data = KeyFile::new();
         if path.exists()
@@ -192,76 +190,23 @@ impl Config {
         let appearance = "Appearance";
         let layout = "Layout";
         let behavior = "Behavior";
-        let legacy_spacing = [
-            integer(layout, "grid_spacing_x")
-                .unwrap_or(140)
-                .clamp(1, 4096),
-            integer(layout, "grid_spacing_y")
-                .unwrap_or(180)
-                .clamp(1, 4096),
-        ];
-
-        let legacy_origin = [
-            integer(layout, "start_offset_x")
-                .unwrap_or(50)
-                .clamp(0, 16384),
-            integer(layout, "start_offset_y")
-                .unwrap_or(50)
-                .clamp(0, 16384),
-        ];
-
-        let spacing = get(layout, "spacing")
-            .as_deref()
-            .and_then(components::<i32, 2>)
-            .unwrap_or(legacy_spacing)
-            .map(|value| value.clamp(1, 4096));
-
-        let origin = get(layout, "origin")
-            .as_deref()
-            .and_then(components::<i32, 2>)
-            .unwrap_or(legacy_origin)
-            .map(|value| value.clamp(0, 16384));
-
-        let legacy_direction = get(layout, "grid_direction");
-        let legacy_wrap = integer(layout, "grid_wrap_count");
         let grid = Grid {
-            spacing,
-            origin,
+            spacing: get(layout, "spacing")
+                .as_deref()
+                .and_then(components::<i32, 2>)
+                .unwrap_or([140, 180])
+                .map(|value| value.clamp(1, 4096)),
+            origin: get(layout, "origin")
+                .as_deref()
+                .and_then(components::<i32, 2>)
+                .unwrap_or([50, 50])
+                .map(|value| value.clamp(0, 16384)),
             horizontal: get(layout, "direction")
-                .or(legacy_direction)
-                .is_some_and(|s| s.eq_ignore_ascii_case("horizontal")),
-            wrap: integer(layout, "wrap_count")
-                .or(legacy_wrap)
-                .unwrap_or(0)
-                .max(0),
+                .is_some_and(|value| value.eq_ignore_ascii_case("horizontal")),
+            wrap: integer(layout, "wrap_count").unwrap_or(0).max(0),
         };
 
-        let legacy_grid = Grid {
-            spacing: [
-                integer(layout, "snap_grid_x")
-                    .unwrap_or(legacy_spacing[0])
-                    .clamp(1, 4096),
-                integer(layout, "snap_grid_y")
-                    .unwrap_or(legacy_spacing[1])
-                    .clamp(1, 4096),
-            ],
-            origin: [
-                integer(layout, "snap_origin_x")
-                    .unwrap_or(legacy_origin[0])
-                    .clamp(0, 16384),
-                integer(layout, "snap_origin_y")
-                    .unwrap_or(legacy_origin[1])
-                    .clamp(0, 16384),
-            ],
-            ..grid
-        };
-
-        let legacy_snap = boolean(behavior, "snap_to_grid").unwrap_or(true);
-        let legacy_overlap = boolean(behavior, "snap_avoid_overlap").unwrap_or(true);
-        let placement = get(layout, "placement");
-        let legacy_button = get(behavior, "rubber_band_button");
-        let legacy_modifier = get(behavior, "rubber_band_modifier");
-        let selection_button = get(behavior, "selection_button").or(legacy_button);
+        let selection_button = get(behavior, "selection_button");
         if selection_button.as_deref() == Some("right") {
             eprintln!(
                 "{}: the right button opens the desktop menu. Using the left button for selection.",
@@ -291,60 +236,28 @@ impl Config {
             .as_ref()
             .map_or(300, |settings| settings.gtk_double_click_time());
 
-        let legacy_double_click =
-            number(behavior, "double_click_timeout").map(|seconds| seconds * 1000.0);
-
-        let legacy_tooltip = number(behavior, "tooltip_delay").map(|seconds| seconds * 1000.0);
         let tooltip_delay = match get(behavior, "tooltip_delay_ms").as_deref() {
             Some("off") => None,
             value => Some(Duration::from_secs_f64(
                 value
                     .and_then(|s| s.parse::<f64>().ok())
                     .filter(|ms| ms.is_finite())
-                    .or(legacy_tooltip)
                     .unwrap_or(1200.0)
                     .clamp(0.0, 30000.0)
                     / 1000.0,
             )),
         };
 
-        let accent = rgba("accent_color");
-        let selection_bg = accent
-            .or(rgba("selection_bg_color"))
-            .unwrap_or(color([0, 102, 204, 255]));
-
+        let selection_bg = rgba("accent_color").unwrap_or(color([0, 102, 204, 255]));
         let mut hover = selection_bg;
         hover[3] *= 220.0 / 255.0;
         let hover_bg = rgba("hover_bg_color").unwrap_or(hover);
-        let text_color = rgba("text_color");
-        let legacy_normal = rgba("label_text_color_normal");
-        let legacy_hover = rgba("label_text_color_hover");
-        let legacy_selected = rgba("label_text_color_selected");
-        let normal = text_color.or(legacy_normal).unwrap_or([1.0; 4]);
 
-        let legacy_nsd_enabled = boolean("Daemon", "enabled");
-        let legacy_socket = get("Daemon", "socket_path");
-        let mount_opener = get("Daemon", "file_manager").filter(|command| command != "xdg-open");
-        let nsd = get("Nsd", "socket_path")
-            .map(|value| config_path(parent, &value))
-            .or_else(|| {
-                legacy_nsd_enabled
-                    .unwrap_or(legacy_socket.is_some() || mount_opener.is_some())
-                    .then(|| {
-                        legacy_socket
-                            .map_or_else(|| PathBuf::from("/tmp/nsd.sock"), |value| expand(&value))
-                    })
-            });
-
-        let legacy_positions = get(behavior, "positions_file").map(|value| expand(&value));
+        let show_drives = boolean("Drives", "enabled").unwrap_or(true);
+        let mount_opener = get("Drives", "file_manager");
         let positions_file =
             get("Desktop", "positions_file").map(|value| config_path(parent, &value));
-
         let directory = get("Desktop", "directory").map(|value| config_path(parent, &value));
-        // Pango now supplies fallback fonts. Recognize the old key without using it.
-        get(appearance, "fallback_font_path");
-
-        let legacy_layer = get(behavior, "layer");
         let config = Self {
             desktop: {
                 let path = desktop.or(directory).unwrap_or_else(desktop_dir);
@@ -352,7 +265,6 @@ impl Config {
             },
             positions: positions
                 .or(positions_file)
-                .or(legacy_positions)
                 .unwrap_or_else(|| config_dir.join("icon_positions.json")),
             icon_size: integer(appearance, "icon_size")
                 .unwrap_or(64)
@@ -370,25 +282,16 @@ impl Config {
             label_bg: rgba("label_bg_color").unwrap_or([0.0; 4]),
             hover_bg,
             selection_bg,
-            text: [
-                normal,
-                text_color.or(legacy_hover).unwrap_or(normal),
-                text_color.or(legacy_selected).unwrap_or(normal),
-            ],
+            text: rgba("text_color").unwrap_or([1.0; 4]),
             tooltip_bg: rgba("tooltip_bg_color").unwrap_or(color([255, 255, 200, 255])),
             emblems: get(appearance, "status_emblems_path").map(|s| expand(&s)),
             grid,
-            legacy_grid,
-            placement: match placement.as_deref() {
+            placement: match get(layout, "placement").as_deref() {
                 Some("free") => Placement::Free,
-                Some("grid") => Placement::Grid,
-                _ if !legacy_snap => Placement::Free,
                 _ => Placement::Grid,
             },
-            avoid_overlap: placement.is_some() || legacy_overlap,
             hidden: boolean(behavior, "show_hidden_files").unwrap_or(false),
             double_click_ms: number(behavior, "double_click_ms")
-                .or(legacy_double_click)
                 .unwrap_or(f64::from(double_click))
                 .clamp(50.0, 5000.0) as u32,
             double_click_distance: gtk_settings
@@ -401,10 +304,7 @@ impl Config {
             } else {
                 0x110
             },
-            band_modifier: match get(behavior, "selection_modifier")
-                .or(legacy_modifier)
-                .as_deref()
-            {
+            band_modifier: match get(behavior, "selection_modifier").as_deref() {
                 Some("none") => None,
                 Some("alt") => Some("Mod1"),
                 Some("ctrl") => Some("Control"),
@@ -416,13 +316,13 @@ impl Config {
                     .unwrap_or(700)
                     .clamp(0, 5000) as u64,
             ),
-            layer: match get("Wayland", "layer").or(legacy_layer).as_deref() {
+            layer: match get("Wayland", "layer").as_deref() {
                 Some("background") => Layer::Background,
                 Some("top") => Layer::Top,
                 Some("overlay") => Layer::Overlay,
                 _ => Layer::Bottom,
             },
-            nsd,
+            show_drives,
             mount_opener,
             path: path.clone(),
         };
@@ -482,11 +382,11 @@ mod tests {
         assert_eq!(config.icon_size, 64);
         assert_eq!(config.desktop, desktop);
         assert_eq!(config.positions, positions);
-        assert!(config.nsd.is_none());
+        assert!(config.show_drives);
     }
 
     #[test]
-    fn legacy_snap_coordinates_are_separate_from_the_unified_grid() {
+    fn loads_layout_and_drive_settings_from_the_ldirs_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ldirs.conf");
         fs::write(
@@ -499,26 +399,24 @@ positions_file=layout.json\n\
 spacing=180, 200\n\
 origin=75, 80\n\
 placement=free\n\
-snap_grid_x=120\n\
-snap_origin_y=25\n\
 [Behavior]\n\
-rubber_band_button=right\n\
+selection_button=right\n\
 tooltip_delay_ms=off\n\
-[Nsd]\n\
-socket_path=mounts.sock\n",
+[Drives]\n\
+enabled=false\n\
+file_manager=thunar --new-window\n",
         )
         .unwrap();
 
         let config = Config::load(Some(path), None, None);
         assert_eq!(config.grid.spacing, [180, 200]);
         assert_eq!(config.grid.origin, [75, 80]);
-        assert_eq!(config.legacy_grid.spacing, [120, 180]);
-        assert_eq!(config.legacy_grid.origin, [50, 25]);
         assert!(config.placement == Placement::Free);
         assert_eq!(config.band_button, 0x110);
         assert!(config.tooltip_delay.is_none());
         assert_eq!(config.desktop, dir.path().join("files"));
         assert_eq!(config.positions, dir.path().join("layout.json"));
-        assert_eq!(config.nsd, Some(dir.path().join("mounts.sock")));
+        assert!(!config.show_drives);
+        assert_eq!(config.mount_opener.as_deref(), Some("thunar --new-window"));
     }
 }

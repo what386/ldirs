@@ -1,9 +1,7 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    io::{self, Read},
-    os::unix::net::UnixStream,
+    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc,
@@ -11,7 +9,6 @@ use std::{
 };
 
 use gtk::{gio, glib, prelude::*};
-use serde::Deserialize;
 use wayland_client::{
     Proxy, QueueHandle,
     protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface},
@@ -26,7 +23,8 @@ use crate::{
     Args,
     clipboard::{Clipboard, FileSelection, Paste, PasteResult},
     config::Config,
-    desktop::{Desktop, Drive, Icon, Point, Rect, Screen, add, open_path, screen_for, sub},
+    desktop::{Desktop, Icon, Point, Rect, Screen, add, open_path, screen_for, sub},
+    drives::DriveWatch,
     i18n::tr,
     menu::{self, Action, Menu},
     paint,
@@ -56,96 +54,6 @@ enum Gesture {
         button: u32,
         original: HashSet<u64>,
     },
-}
-
-#[derive(Default)]
-struct Nsd {
-    socket: Option<UnixStream>,
-    pending: Vec<u8>,
-    next_attempt: Option<Instant>,
-}
-
-#[derive(Deserialize)]
-struct NsdEvent {
-    action: String,
-    payload: Drive,
-}
-
-impl Nsd {
-    fn poll(&mut self, path: &Path, desktop: &mut Desktop) -> bool {
-        if self.socket.is_none() {
-            let now = Instant::now();
-            if self.next_attempt.is_some_and(|next| now < next) {
-                return false;
-            }
-
-            self.next_attempt = Some(now + Duration::from_secs(2));
-            self.socket = UnixStream::connect(path)
-                .ok()
-                .filter(|socket| socket.set_nonblocking(true).is_ok());
-        }
-
-        let Some(socket) = self.socket.as_mut() else {
-            return false;
-        };
-
-        let mut data = [0; 8192];
-        let count = match socket.read(&mut data) {
-            Ok(0) => {
-                self.socket = None;
-                self.pending.clear();
-                return false;
-            }
-            Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                return false;
-            }
-            Err(_) => {
-                self.socket = None;
-                self.pending.clear();
-                return false;
-            }
-        };
-
-        self.pending.extend_from_slice(&data[..count]);
-        let mut changed = false;
-        if let Some(last) = self.pending.iter().rposition(|b| *b == b'\n') {
-            let drained: Vec<_> = self.pending.drain(..=last).collect();
-            for line in drained.split(|b| *b == b'\n') {
-                let Ok(event) = serde_json::from_slice::<NsdEvent>(line) else {
-                    continue;
-                };
-
-                match event.action.as_str() {
-                    "mounted"
-                        if !event.payload.device.is_empty()
-                            && event.payload.mount_point.is_absolute() =>
-                    {
-                        desktop
-                            .drives
-                            .insert(event.payload.device.clone(), event.payload);
-                        changed = true;
-                    }
-                    "unmounted" => {
-                        changed |= desktop.drives.remove(&event.payload.device).is_some()
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if self.pending.len() > 64 * 1024 {
-            self.pending.clear();
-            self.socket = None;
-        }
-
-        changed
-    }
 }
 
 pub struct App {
@@ -186,7 +94,7 @@ pub struct App {
     menu: Option<Menu>,
     menu_revision: u64,
     artwork_revision: u64,
-    nsd: Nsd,
+    drive_watch: Option<DriveWatch>,
     files_changed: Rc<Cell<bool>>,
     reload_files: bool,
     directory_watch: Option<gio::FileMonitor>,
@@ -208,6 +116,7 @@ impl App {
         let mut app = Self {
             config_stamp: stamp(&config.path),
             desktop_stamp: stamp(&config.desktop),
+            drive_watch: config.show_drives.then(DriveWatch::new),
             config,
             args,
             globals: None,
@@ -245,7 +154,6 @@ impl App {
             menu: None,
             menu_revision: 0,
             artwork_revision: 0,
-            nsd: Nsd::default(),
             files_changed: Rc::new(Cell::new(false)),
             reload_files: true,
             directory_watch: None,
@@ -324,8 +232,15 @@ impl App {
             }
         }
 
-        if let Some(path) = &self.config.nsd {
-            self.reload_files |= self.nsd.poll(path, &mut self.desktop);
+        if let Some(watch) = &self.drive_watch {
+            match watch.refresh() {
+                Ok(Some(drives)) if self.desktop.drives != drives => {
+                    self.desktop.drives = drives;
+                    self.reload_files = true;
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("ldirs: could not read mounted drives: {error}"),
+            }
         }
 
         self.reload_files |= self.files_changed.replace(false);
@@ -406,8 +321,8 @@ impl App {
             || self.config.tooltip_bg != previous.tooltip_bg
             || self.config.ui_size != previous.ui_size;
 
-        if self.config.nsd != previous.nsd {
-            self.nsd = Nsd::default();
+        if self.config.show_drives != previous.show_drives {
+            self.drive_watch = self.config.show_drives.then(DriveWatch::new);
             self.desktop.drives.clear();
             self.reload_files = true;
         }
