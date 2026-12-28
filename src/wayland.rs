@@ -566,7 +566,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             } => {
                 if let Some(keymap) = &mut state.keymap {
                     keymap.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    state.dirty = true;
+                    state.keyboard_modifiers_changed();
                 }
             }
             wl_keyboard::Event::Enter { .. } => state.keyboard_focused = true,

@@ -447,8 +447,8 @@ impl Desktop {
                 Sort::Name => std::cmp::Ordering::Equal,
                 Sort::Type => type_order(&a.kind).cmp(&type_order(&b.kind)),
                 Sort::Date => b.modified.cmp(&a.modified),
-                Sort::Grid if config.grid.horizontal => [a.at[1], a.at[0]].cmp(&[b.at[1], b.at[0]]),
-                Sort::Grid => a.at.cmp(&b.at),
+                Sort::Grid => grid_order(a.at, config.grid.horizontal)
+                    .cmp(&grid_order(b.at, config.grid.horizontal)),
             }
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
@@ -459,6 +459,32 @@ impl Desktop {
 
     pub fn get(&self, id: u64) -> Option<&Icon> {
         self.icons.iter().find(|icon| icon.id == id)
+    }
+
+    pub fn selection_range(
+        &self,
+        anchor: u64,
+        target: u64,
+        config: &Config,
+        screens: &[Screen],
+    ) -> Vec<u64> {
+        let mut icons: Vec<_> = self.icons.iter().collect();
+        let center_offset = config.tile_size().map(|dimension| dimension / 2);
+        icons.sort_by_cached_key(|icon| {
+            let screen = screen_for(add(icon.at, center_offset), screens)
+                .map(|screen| (screen.rect.at, screen.id));
+            (screen, grid_order(icon.at, config.grid.horizontal), icon.id)
+        });
+        let anchor_index = icons.iter().position(|icon| icon.id == anchor);
+        let target_index = icons.iter().position(|icon| icon.id == target);
+        if let (Some(a), Some(b)) = (anchor_index, target_index) {
+            icons[a.min(b)..=a.max(b)]
+                .iter()
+                .map(|icon| icon.id)
+                .collect()
+        } else {
+            vec![target]
+        }
     }
 
     pub fn rename_position(
@@ -661,6 +687,10 @@ pub fn screen_for(point: Point, screens: &[Screen]) -> Option<&Screen> {
 
 fn distance(a: Point, b: Point) -> u32 {
     a[0].abs_diff(b[0]).saturating_add(a[1].abs_diff(b[1]))
+}
+
+fn grid_order([x, y]: Point, horizontal: bool) -> Point {
+    if horizontal { [y, x] } else { [x, y] }
 }
 
 fn type_order(kind: &str) -> u8 {
@@ -871,6 +901,39 @@ mod tests {
         assert_eq!(
             distance(first, next),
             config.tile_size()[0].min(config.tile_size()[1]) as u32
+        );
+    }
+
+    #[test]
+    fn range_selection_follows_grid_direction_and_current_icon_positions() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("desktop");
+        fs::create_dir(&workspace).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(workspace.join(name), "file").unwrap();
+        }
+        let mut config = Config::load(
+            Some(directory.path().join("missing.toml")),
+            Some(workspace),
+            Some(directory.path().join("positions.json")),
+        );
+        let screens = [screen()];
+        let mut desktop = Desktop::new(&config);
+        desktop.reload(&config, &screens, false);
+        let positions = [[50, 50], [190, 50], [50, 178], [190, 178]];
+        for (icon, at) in desktop.icons.iter_mut().zip(positions) {
+            icon.at = at;
+        }
+        let ids: Vec<_> = desktop.icons.iter().map(|icon| icon.id).collect();
+
+        assert_eq!(
+            desktop.selection_range(ids[1], ids[0], &config, &screens),
+            [ids[0], ids[2], ids[1]]
+        );
+        config.grid.horizontal = true;
+        assert_eq!(
+            desktop.selection_range(ids[0], ids[2], &config, &screens),
+            [ids[0], ids[1], ids[2]]
         );
     }
 

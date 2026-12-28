@@ -65,6 +65,7 @@ layer = "bottom"
 [drives]
 # Show mounted drive icons on the desktop.
 enabled = true
+
 # Command for opening drives. Defaults to the system's file manager.
 # The mount path is appended as an argument, for example to thunar --new-window.
 # file_manager = "thunar --new-window"

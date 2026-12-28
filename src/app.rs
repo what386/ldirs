@@ -48,12 +48,25 @@ const MIDDLE: u32 = 0x112;
 const ICON_CUT_STATE: usize = 6;
 const ICON_DROP_TARGET_STATE: usize = 12;
 
+#[derive(Clone, Copy)]
+struct SelectionModifiers {
+    control: bool,
+    shift: bool,
+}
+
+impl SelectionModifiers {
+    fn modifies_selection(self) -> bool {
+        self.control || self.shift
+    }
+}
+
 enum Gesture {
     Press {
         id: u64,
         start: Point,
-        origins: HashMap<u64, Point>,
         serial: u32,
+        modifiers: SelectionModifiers,
+        awaiting_modifiers: bool,
     },
     Drag {
         id: u64,
@@ -109,6 +122,7 @@ pub struct App {
     icon_labels: HashMap<u64, paint::IconLabel>,
     pub rename: Option<Rename>,
     selected: HashSet<u64>,
+    selection_anchor: Option<u64>,
     hover: Option<u64>,
     hover_until: Option<Instant>,
     tooltip: bool,
@@ -174,6 +188,7 @@ impl App {
             icon_labels: HashMap::new(),
             rename: None,
             selected: HashSet::new(),
+            selection_anchor: None,
             hover: None,
             hover_until: None,
             tooltip: false,
@@ -321,6 +336,12 @@ impl App {
 
         if self.dirty {
             self.selected.retain(|id| self.desktop.get(*id).is_some());
+            if self
+                .selection_anchor
+                .is_some_and(|id| self.desktop.get(id).is_none())
+            {
+                self.selection_anchor = None;
+            }
             if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
                 self.set_hover(None);
             }
@@ -393,6 +414,7 @@ impl App {
             desktop.drives = std::mem::take(&mut self.desktop.drives);
             self.desktop = desktop;
             self.selected.clear();
+            self.selection_anchor = None;
             self.set_hover(None);
             self.last_click = None;
             self.icon_labels.clear();
@@ -449,6 +471,56 @@ impl App {
         self.keymap
             .as_ref()
             .is_some_and(|state| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE))
+    }
+
+    fn selection_modifiers(&self) -> SelectionModifiers {
+        SelectionModifiers {
+            control: self.modifier("Control"),
+            shift: self.modifier("Shift"),
+        }
+    }
+
+    pub fn keyboard_modifiers_changed(&mut self) {
+        let current = self.selection_modifiers();
+        if let Some(Gesture::Press {
+            modifiers,
+            awaiting_modifiers,
+            ..
+        }) = &mut self.gesture
+            && *awaiting_modifiers
+        {
+            // Some compositors send the initial modifier mask after the click grants focus.
+            *modifiers = current;
+            *awaiting_modifiers = false;
+        }
+        self.dirty = true;
+    }
+
+    fn select_icon(&mut self, id: u64, modifiers: SelectionModifiers) {
+        if modifiers.shift {
+            let anchor = self
+                .selection_anchor
+                .filter(|id| self.desktop.get(*id).is_some())
+                .unwrap_or(id);
+            let range = self
+                .desktop
+                .selection_range(anchor, id, &self.config, &self.screens);
+            if !modifiers.control {
+                self.selected.clear();
+            }
+            self.selected.extend(range);
+            self.selection_anchor = Some(anchor);
+        } else {
+            if modifiers.control {
+                if !self.selected.remove(&id) {
+                    self.selected.insert(id);
+                }
+            } else if !self.selected.contains(&id) {
+                self.selected.clear();
+                self.selected.insert(id);
+            }
+            self.selection_anchor = Some(id);
+        }
     }
 
     fn band_modifier(&self) -> bool {
@@ -538,15 +610,27 @@ impl App {
             return;
         }
 
-        if let Some(Gesture::Press { start, .. }) = &self.gesture
+        if let Some(Gesture::Press {
+            start, modifiers, ..
+        }) = &self.gesture
+            && !modifiers.modifies_selection()
             && sub(at, *start).iter().any(|v| v.abs_diff(0) >= 5)
             && let Some(Gesture::Press {
                 id,
                 start,
-                origins,
                 serial,
+                modifiers,
+                ..
             }) = self.gesture.take()
         {
+            self.select_icon(id, modifiers);
+            let origins = self
+                .desktop
+                .icons
+                .iter()
+                .filter(|icon| self.selected.contains(&icon.id))
+                .map(|icon| (icon.id, icon.at))
+                .collect();
             self.set_hover(None);
             self.last_click = None;
             if let Some((source, preview)) = self.start_file_drag(id, &origins, serial, queue) {
@@ -906,8 +990,16 @@ impl App {
             }
 
             match self.gesture.take() {
-                Some(Gesture::Press { id, start, .. }) => {
-                    if self.last_click.is_some_and(|(previous, time, at)| {
+                Some(Gesture::Press {
+                    id,
+                    start,
+                    modifiers,
+                    ..
+                }) => {
+                    self.select_icon(id, modifiers);
+                    if modifiers.modifies_selection() {
+                        self.last_click = None;
+                    } else if self.last_click.is_some_and(|(previous, time, at)| {
                         previous == id
                             && timestamp.wrapping_sub(time) <= self.config.double_click_ms
                             && (0..2).all(|i| {
@@ -958,7 +1050,7 @@ impl App {
         }
 
         let hit = self.hit(at);
-        let control = self.modifier("Control");
+        let modifiers = self.selection_modifiers();
         self.tooltip = false;
         self.hover_until = None;
         if hit.is_none()
@@ -966,9 +1058,10 @@ impl App {
             && button == self.config.band_button
             && (self.band_modifier() || (!self.keyboard_focused && self.grace.is_some()))
         {
-            let original = if control {
+            let original = if modifiers.control {
                 self.selected.clone()
             } else {
+                self.selection_anchor = None;
                 HashSet::new()
             };
 
@@ -986,6 +1079,7 @@ impl App {
             {
                 self.selected.clear();
                 self.selected.insert(id);
+                self.selection_anchor = Some(id);
             }
 
             if let Some(screen) = screen_for(at, &self.screens) {
@@ -1029,35 +1123,16 @@ impl App {
             }
         } else if button == LEFT {
             if let Some(id) = hit {
-                if control {
-                    if !self.selected.remove(&id) {
-                        self.selected.insert(id);
-                    }
-
-                    self.last_click = None;
-                } else {
-                    if !self.selected.contains(&id) {
-                        self.selected.clear();
-                        self.selected.insert(id);
-                    }
-
-                    let origins = self
-                        .desktop
-                        .icons
-                        .iter()
-                        .filter(|icon| self.selected.contains(&icon.id))
-                        .map(|icon| (icon.id, icon.at))
-                        .collect();
-
-                    self.gesture = Some(Gesture::Press {
-                        id,
-                        start: at,
-                        origins,
-                        serial: self.input_serial,
-                    });
-                }
+                self.gesture = Some(Gesture::Press {
+                    id,
+                    start: at,
+                    serial: self.input_serial,
+                    modifiers,
+                    awaiting_modifiers: !self.keyboard_focused && !modifiers.modifies_selection(),
+                });
             } else {
                 self.selected.clear();
+                self.selection_anchor = None;
                 self.last_click = None;
             }
         } else if button != MIDDLE {
@@ -1075,6 +1150,7 @@ impl App {
 
         self.dismiss_menu();
         self.selected.clear();
+        self.selection_anchor = None;
     }
 
     fn dismiss_menu(&mut self) {
@@ -1199,6 +1275,7 @@ impl App {
 
         self.reload_desktop(false);
         self.selected.clear();
+        self.selection_anchor = None;
         if let Some(icon) = self
             .desktop
             .icons
@@ -1207,6 +1284,7 @@ impl App {
             .cloned()
         {
             self.selected.insert(icon.id);
+            self.selection_anchor = Some(icon.id);
             self.start_rename(&icon);
         }
 
@@ -1480,6 +1558,7 @@ impl App {
                         .filter(|icon| icon.path == dest)
                         .map(|icon| icon.id),
                 );
+                self.selection_anchor = self.selected.iter().next().copied();
                 self.desktop.save(&self.config, &self.screens);
             }
             Err(error) => {
