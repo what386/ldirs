@@ -11,7 +11,7 @@ exclude = [".github", "scripts/", "ld-icons/"]
 [dependencies]
 cairo-rs = "0.18"
 clap = { version = "4.6", features = ["derive"] }
-gtk = { version = "0.18", features = ["v3_24"] }
+gtk = { version = "0.19", features = ["v3_24"] }
 gettext = "0.4"
 libc = "0.2"
 memmap2 = "0.9"
