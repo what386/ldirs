@@ -7,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+use gio_unix::DesktopAppInfo;
 use gtk::{gio, prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -131,7 +132,7 @@ pub struct Icon {
     pub length: u64,
     pub symlink: bool,
     pub readonly: bool,
-    pub launcher: Option<gio::DesktopAppInfo>,
+    pub launcher: Option<DesktopAppInfo>,
     pub drive: bool,
     pub revision: u64,
 }
@@ -146,7 +147,7 @@ impl Icon {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
             && !directory)
-            .then(|| gio::DesktopAppInfo::from_filename(&path))
+            .then(|| DesktopAppInfo::from_filename(&path))
             .flatten();
 
         let name = launcher.as_ref().map_or_else(
