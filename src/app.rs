@@ -428,8 +428,7 @@ impl App {
             for output in self.outputs.values_mut() {
                 if let Some(layer) = &output.layer {
                     if layer.role.version() >= 2 {
-                        layer.role.set_layer(self.config.layer);
-                        layer.surface.commit();
+                        layer.set_desktop_layer(self.config.layer);
                     } else {
                         output.layer.take();
                     }

@@ -23,7 +23,10 @@ use wayland_protocols::{
     },
     xdg::xdg_output::zv1::client::zxdg_output_v1,
 };
-use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{self, Layer},
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity},
+};
 
 use crate::{
     app::App,
@@ -316,6 +319,17 @@ pub enum LayerRole {
     Rename,
 }
 
+fn desktop_keyboard_mode(layer: Layer, version: u32) -> KeyboardInteractivity {
+    if version >= 4 {
+        KeyboardInteractivity::OnDemand
+    } else if matches!(layer, Layer::Background | Layer::Bottom) {
+        // Older layer-shell versions use this mode to make lower layers focusable.
+        KeyboardInteractivity::Exclusive
+    } else {
+        KeyboardInteractivity::None
+    }
+}
+
 pub struct LayerSurface {
     pub surface: wl_surface::WlSurface,
     pub role: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -384,17 +398,14 @@ impl LayerSurface {
         );
 
         let viewport = globals.viewporter.get_viewport(&surface, queue, ());
-        use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
+        use zwlr_layer_surface_v1::Anchor;
         role.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         role.set_size(0, 0);
         role.set_exclusive_zone(-1);
         match kind {
             LayerRole::Rename => role.set_keyboard_interactivity(KeyboardInteractivity::Exclusive),
             LayerRole::Desktop(_) => {
-                if role.version() >= 4 {
-                    role.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
-                }
-
+                role.set_keyboard_interactivity(desktop_keyboard_mode(layer, role.version()));
                 globals.set_input(&surface, queue, &[]);
             }
         }
@@ -412,6 +423,13 @@ impl LayerSurface {
             size: [0; 2],
             pending_frame: false,
         })
+    }
+
+    pub fn set_desktop_layer(&self, layer: Layer) {
+        self.role.set_layer(layer);
+        self.role
+            .set_keyboard_interactivity(desktop_keyboard_mode(layer, self.role.version()));
+        self.surface.commit();
     }
 
     pub fn resize(&mut self, size: Point) {
@@ -532,7 +550,31 @@ impl Drop for Output {
 
 #[cfg(test)]
 mod tests {
-    use super::output_render_scale;
+    use super::{KeyboardInteractivity, Layer, desktop_keyboard_mode, output_render_scale};
+
+    #[test]
+    fn layer_shell_v3_keeps_lower_desktop_layers_focusable() {
+        assert_eq!(
+            desktop_keyboard_mode(Layer::Bottom, 3),
+            KeyboardInteractivity::Exclusive
+        );
+        assert_eq!(
+            desktop_keyboard_mode(Layer::Background, 3),
+            KeyboardInteractivity::Exclusive
+        );
+        assert_eq!(
+            desktop_keyboard_mode(Layer::Top, 3),
+            KeyboardInteractivity::None
+        );
+        assert_eq!(
+            desktop_keyboard_mode(Layer::Overlay, 3),
+            KeyboardInteractivity::None
+        );
+        assert_eq!(
+            desktop_keyboard_mode(Layer::Bottom, 4),
+            KeyboardInteractivity::OnDemand
+        );
+    }
 
     #[test]
     fn output_resize_replaces_a_stale_fractional_scale() {
