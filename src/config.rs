@@ -6,7 +6,8 @@ use std::{
     time::Duration,
 };
 
-use gtk::{glib::KeyFile, pango, prelude::*};
+use gtk::{pango, prelude::*};
+use toml::{Table, Value};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 
 use crate::desktop::Point;
@@ -96,54 +97,47 @@ fn config_path(parent: &Path, value: &str) -> PathBuf {
     parent.join(expand(value))
 }
 
-fn flag(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "on" | "yes" | "1" => Some(true),
-        "false" | "off" | "no" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-fn components<T: std::str::FromStr, const N: usize>(value: &str) -> Option<[T; N]> {
-    value
-        .split(',')
-        .map(|part| part.trim().parse())
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?
-        .try_into()
-        .ok()
+fn numeric_value(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Integer(number) => *number as f64,
+        Value::Float(number) => *number,
+        _ => return None,
+    };
+    number.is_finite().then_some(number)
 }
 
 fn color(rgba: [u8; 4]) -> Color {
     rgba.map(|channel| f64::from(channel) / 255.0)
 }
 
-struct Ini {
-    data: KeyFile,
+struct Settings {
+    data: Table,
     used: RefCell<HashSet<(&'static str, &'static str)>>,
 }
 
-impl Ini {
-    fn get(&self, section: &'static str, key: &'static str) -> Option<String> {
+impl Settings {
+    fn get(&self, section: &'static str, key: &'static str) -> Option<&Value> {
         self.used.borrow_mut().insert((section, key));
-        self.data.string(section, key).ok().and_then(|s| {
-            let value = s.trim();
-            (!value.is_empty()).then(|| value.to_owned())
-        })
+        self.data.get(section)?.as_table()?.get(key)
     }
 
     fn warn_unused(&self, path: &Path) {
         let used = self.used.borrow();
-        for group in self.data.groups() {
-            if let Ok(keys) = self.data.keys(&group) {
-                for key in keys {
-                    if !used.contains(&(group.as_str(), key.as_str())) {
+        for (section, value) in &self.data {
+            if let Some(table) = value.as_table() {
+                for key in table.keys() {
+                    if !used.contains(&(section.as_str(), key.as_str())) {
                         eprintln!(
-                            "{}: ignoring unknown setting [{group}] {key}",
+                            "{}: ignoring unknown setting [{section}] {key}",
                             path.display()
                         );
                     }
                 }
+            } else {
+                eprintln!(
+                    "{}: expected a configuration table for {section}",
+                    path.display()
+                );
             }
         }
     }
@@ -156,58 +150,54 @@ impl Config {
         positions: Option<PathBuf>,
     ) -> Self {
         let config_dir = config_home().join("ldirs");
-        let path = path.unwrap_or_else(|| config_dir.join("ldirs.conf"));
+        let path = path.unwrap_or_else(|| config_dir.join("config.toml"));
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut data = KeyFile::new();
-        if path.exists()
-            && let Err(error) = data.load_from_file(&path, gtk::glib::KeyFileFlags::NONE)
-        {
-            eprintln!("{}: {error}. Using defaults.", path.display());
-            data = KeyFile::new();
-        }
-
-        let ini = Ini {
-            data,
+        let data = fs::read_to_string(&path).and_then(|contents| {
+            toml::from_str(&contents)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        });
+        let settings = Settings {
+            data: match data {
+                Ok(table) => table,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Table::new(),
+                Err(error) => {
+                    eprintln!("{}: {error}. Using defaults.", path.display());
+                    Table::new()
+                }
+            },
             used: RefCell::new(HashSet::new()),
         };
 
-        let get = |section, key| ini.get(section, key);
-        let integer = |section, key| get(section, key).and_then(|value| value.parse::<i32>().ok());
-        let number = |section, key| {
+        let get = |section, key| settings.get(section, key);
+        let string = |section, key| {
             get(section, key)
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|n| n.is_finite())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         };
+        let integer = |section, key| i32::try_from(get(section, key)?.as_integer()?).ok();
+        let number = |section, key| get(section, key).and_then(numeric_value);
+        let boolean = |section, key| get(section, key).and_then(Value::as_bool);
+        let pair = |section, key| get(section, key)?.clone().try_into::<Point>().ok();
+        let rgba = |key| Some(color(get("appearance", key)?.clone().try_into().ok()?));
 
-        let boolean = |section, key| get(section, key).as_deref().and_then(flag);
-        let rgba = |key| {
-            get("Appearance", key)
-                .as_deref()
-                .and_then(components)
-                .map(color)
-        };
-
-        let appearance = "Appearance";
-        let layout = "Layout";
-        let behavior = "Behavior";
+        let appearance = "appearance";
+        let layout = "layout";
+        let behavior = "behavior";
         let grid = Grid {
-            spacing: get(layout, "spacing")
-                .as_deref()
-                .and_then(components::<i32, 2>)
+            spacing: pair(layout, "spacing")
                 .unwrap_or([140, 180])
                 .map(|value| value.clamp(1, 4096)),
-            origin: get(layout, "origin")
-                .as_deref()
-                .and_then(components::<i32, 2>)
+            origin: pair(layout, "origin")
                 .unwrap_or([50, 50])
                 .map(|value| value.clamp(0, 16384)),
-            horizontal: get(layout, "direction")
+            horizontal: string(layout, "direction")
                 .is_some_and(|value| value.eq_ignore_ascii_case("horizontal")),
             wrap: integer(layout, "wrap_count").unwrap_or(0).max(0),
         };
 
-        let selection_button = get(behavior, "selection_button");
-        if selection_button.as_deref() == Some("right") {
+        let selection_button = string(behavior, "selection_button");
+        if selection_button == Some("right") {
             eprintln!(
                 "{}: the right button opens the desktop menu. Using the left button for selection.",
                 path.display()
@@ -236,12 +226,11 @@ impl Config {
             .as_ref()
             .map_or(300, |settings| settings.gtk_double_click_time());
 
-        let tooltip_delay = match get(behavior, "tooltip_delay_ms").as_deref() {
-            Some("off") => None,
+        let tooltip_delay = match get(behavior, "tooltip_delay_ms") {
+            Some(Value::String(value)) if value == "off" => None,
             value => Some(Duration::from_secs_f64(
                 value
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|ms| ms.is_finite())
+                    .and_then(numeric_value)
                     .unwrap_or(1200.0)
                     .clamp(0.0, 30000.0)
                     / 1000.0,
@@ -253,11 +242,11 @@ impl Config {
         hover[3] *= 220.0 / 255.0;
         let hover_bg = rgba("hover_bg_color").unwrap_or(hover);
 
-        let show_drives = boolean("Drives", "enabled").unwrap_or(true);
-        let mount_opener = get("Drives", "file_manager");
+        let show_drives = boolean("drives", "enabled").unwrap_or(true);
+        let mount_opener = string("drives", "file_manager").map(str::to_owned);
         let positions_file =
-            get("Desktop", "positions_file").map(|value| config_path(parent, &value));
-        let directory = get("Desktop", "directory").map(|value| config_path(parent, &value));
+            string("desktop", "positions_file").map(|value| config_path(parent, value));
+        let directory = string("desktop", "directory").map(|value| config_path(parent, value));
         let config = Self {
             desktop: {
                 let path = desktop.or(directory).unwrap_or_else(desktop_dir);
@@ -272,7 +261,7 @@ impl Config {
             label_size: number(appearance, "label_font_size")
                 .unwrap_or(14.0)
                 .clamp(8.0, 48.0),
-            label_font: get(appearance, "label_font"),
+            label_font: string(appearance, "label_font").map(str::to_owned),
             ui_font,
             ui_size: if ui_size > 0.0 {
                 ui_size.clamp(8.0, 48.0)
@@ -284,9 +273,9 @@ impl Config {
             selection_bg,
             text: rgba("text_color").unwrap_or([1.0; 4]),
             tooltip_bg: rgba("tooltip_bg_color").unwrap_or(color([255, 255, 200, 255])),
-            emblems: get(appearance, "status_emblems_path").map(|s| expand(&s)),
+            emblems: string(appearance, "status_emblems_path").map(expand),
             grid,
-            placement: match get(layout, "placement").as_deref() {
+            placement: match string(layout, "placement") {
                 Some("free") => Placement::Free,
                 _ => Placement::Grid,
             },
@@ -299,12 +288,12 @@ impl Config {
                 .map_or(5, |settings| settings.gtk_double_click_distance())
                 .max(0) as u32,
             tooltip_delay,
-            band_button: if selection_button.as_deref() == Some("middle") {
+            band_button: if selection_button == Some("middle") {
                 0x112
             } else {
                 0x110
             },
-            band_modifier: match get(behavior, "selection_modifier").as_deref() {
+            band_modifier: match string(behavior, "selection_modifier") {
                 Some("none") => None,
                 Some("alt") => Some("Mod1"),
                 Some("ctrl") => Some("Control"),
@@ -316,7 +305,7 @@ impl Config {
                     .unwrap_or(700)
                     .clamp(0, 5000) as u64,
             ),
-            layer: match get("Wayland", "layer").as_deref() {
+            layer: match string("wayland", "layer") {
                 Some("background") => Layer::Background,
                 Some("top") => Layer::Top,
                 Some("overlay") => Layer::Overlay,
@@ -327,7 +316,7 @@ impl Config {
             path: path.clone(),
         };
 
-        ini.warn_unused(&path);
+        settings.warn_unused(&path);
         config
     }
 
@@ -371,12 +360,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_ini_discards_partial_data_and_preserves_cli_paths() {
+    fn malformed_toml_discards_partial_data_and_preserves_cli_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ldirs.conf");
+        let path = dir.path().join("config.toml");
         let desktop = dir.path().join("desktop");
         let positions = dir.path().join("positions.json");
-        fs::write(&path, "[Appearance]\nicon_size=96\n[Broken\n").unwrap();
+        fs::write(&path, "[appearance]\nicon_size = 96\n[broken\n").unwrap();
 
         let config = Config::load(Some(path), Some(desktop.clone()), Some(positions.clone()));
         assert_eq!(config.icon_size, 64);
@@ -388,23 +377,29 @@ mod tests {
     #[test]
     fn loads_layout_and_drive_settings_from_the_ldirs_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ldirs.conf");
+        let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "\
-[Desktop]\n\
-directory=files\n\
-positions_file=layout.json\n\
-[Layout]\n\
-spacing=180, 200\n\
-origin=75, 80\n\
-placement=free\n\
-[Behavior]\n\
-selection_button=right\n\
-tooltip_delay_ms=off\n\
-[Drives]\n\
-enabled=false\n\
-file_manager=thunar --new-window\n",
+            r#"
+[desktop]
+directory = "files"
+positions_file = "layout.json"
+[appearance]
+icon_size = "96"
+label_font_size = 15.5
+accent_color = [12, 34, 56, 78]
+[layout]
+spacing = [180, 200]
+origin = [75, 80]
+placement = "free"
+[behavior]
+selection_button = "right"
+double_click_ms = 275
+tooltip_delay_ms = "off"
+[drives]
+enabled = false
+file_manager = "thunar --new-window"
+"#,
         )
         .unwrap();
 
@@ -412,11 +407,27 @@ file_manager=thunar --new-window\n",
         assert_eq!(config.grid.spacing, [180, 200]);
         assert_eq!(config.grid.origin, [75, 80]);
         assert!(config.placement == Placement::Free);
+        assert_eq!(config.icon_size, 64);
+        assert_eq!(config.label_size, 15.5);
+        assert_eq!(config.selection_bg, color([12, 34, 56, 78]));
         assert_eq!(config.band_button, 0x110);
+        assert_eq!(config.double_click_ms, 275);
         assert!(config.tooltip_delay.is_none());
         assert_eq!(config.desktop, dir.path().join("files"));
         assert_eq!(config.positions, dir.path().join("layout.json"));
         assert!(!config.show_drives);
         assert_eq!(config.mount_opener.as_deref(), Some("thunar --new-window"));
+    }
+
+    #[test]
+    fn example_toml_loads_with_default_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let defaults = Config::load(Some(path.clone()), None, None);
+        let example = include_str!("../example.toml");
+        assert!(toml::from_str::<Table>(example).is_ok());
+        fs::write(&path, example).unwrap();
+
+        assert!(Config::load(Some(path), None, None) == defaults);
     }
 }

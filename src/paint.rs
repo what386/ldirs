@@ -619,7 +619,7 @@ mod tests {
 
     fn setup() -> (Config, pango::Layout) {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::load(Some(dir.path().join("ldirs.conf")), None, None);
+        let mut config = Config::load(Some(dir.path().join("config.toml")), None, None);
         config.icon_size = 64;
         config.grid.spacing[0] = 140;
         config.label_font = Some("Sans".into());

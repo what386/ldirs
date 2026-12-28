@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn clipboard_actions_match_the_clicked_target_and_selection() {
         let directory = tempfile::tempdir().unwrap();
-        let config = Config::load(Some(directory.path().join("ldirs.conf")), None, None);
+        let config = Config::load(Some(directory.path().join("config.toml")), None, None);
         let screen = Screen {
             id: 0,
             name: "test".into(),
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn hidden_files_is_in_more_and_switches_cleanly_to_sort() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = Config::load(Some(directory.path().join("ldirs.conf")), None, None);
+        let mut config = Config::load(Some(directory.path().join("config.toml")), None, None);
         config.ui_size = 14.0;
         let screen = Screen {
             id: 0,

@@ -24,7 +24,7 @@ struct Args {
     #[arg(long)]
     desktop: Option<PathBuf>,
 
-    /// INI configuration file
+    /// TOML configuration file
     #[arg(short, long, value_name = "FILE")]
     conf: Option<PathBuf>,
 

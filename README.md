@@ -34,25 +34,25 @@ Create the config directory if it does not already exist.
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ldirs"
 ```
 
-Save your settings as `ldirs.conf` in that directory. `ldirs` also saves icon positions there in `icon_positions.json` by default. Use `--conf` or `--pos` to specify different paths.
+Save your settings as `config.toml` in that directory. `ldirs` also saves icon positions there in `icon_positions.json` by default. Use `--conf` or `--pos` to specify different paths.
 
-Copy [example.conf](example.conf) to get every supported setting with its default.
+Copy [example.toml](example.toml) to get every supported setting with its default.
 
 Here is an example with larger filenames and tooltips turned off.
 
-```ini
-[Appearance]
+```toml
+[appearance]
 label_font_size = 16
 
-[Layout]
-spacing = 140, 180
+[layout]
+spacing = [140, 180]
 
-[Behavior]
-tooltip_delay_ms = off
+[behavior]
+tooltip_delay_ms = "off"
 ```
 
-- Add `directory = ~/Projects` under `[Desktop]` to always show a different folder.
-- Add `placement = free` under `[Layout]` to place icons anywhere on the desktop.
+- Add `directory = "~/Projects"` under `[desktop]` to always show a different folder.
+- Add `placement = "free"` under `[layout]` to place icons anywhere on the desktop.
 
 ## Use the desktop
 
@@ -69,14 +69,14 @@ tooltip_delay_ms = off
 
 `ldirs` shows mounted filesystems under `/media`, `/mnt`, `/run/media/$USER`, and visible paths beneath your home directory. Icons update when filesystems are mounted or unmounted. Double-click a drive icon to open its mount point in your default file manager.
 
-To hide drive icons, add this setting to `ldirs.conf`.
+To hide drive icons, add this setting to `config.toml`.
 
-```ini
-[Drives]
+```toml
+[drives]
 enabled = false
 ```
 
-To use a different file manager for drives, set `file_manager` under `[Drives]`, for example `file_manager = thunar --new-window`.
+To use a different file manager for drives, set `file_manager` under `[drives]`, for example `file_manager = "thunar --new-window"`.
 
 ## License
 

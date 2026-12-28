@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn automatic_and_drag_placement_share_the_same_grid() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::load(Some(dir.path().join("missing.conf")), None, None);
+        let mut config = Config::load(Some(dir.path().join("missing.toml")), None, None);
         config.grid.spacing = [1, 1];
         config.grid.wrap = 1;
         let screens = [screen()];
@@ -791,7 +791,7 @@ mod tests {
     #[test]
     fn crowded_drop_search_stops_after_a_fixed_number_of_cells() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::load(Some(dir.path().join("missing.conf")), None, None);
+        let mut config = Config::load(Some(dir.path().join("missing.toml")), None, None);
         config.grid.spacing = [1, 1];
         let mut large = screen();
         large.rect.size = [65_535, 65_535];
@@ -808,14 +808,14 @@ mod tests {
     }
 
     #[test]
-    fn hidden_state_is_per_directory_and_leaves_the_ini_untouched() {
+    fn hidden_state_is_per_directory_and_leaves_the_config_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let ini = dir.path().join("ldirs.conf");
+        let config_path = dir.path().join("config.toml");
         let positions = dir.path().join("positions.json");
-        fs::write(&ini, "[Behavior]\nshow_hidden_files=false\n").unwrap();
+        fs::write(&config_path, "[behavior]\nshow_hidden_files=false\n").unwrap();
         let config = |name| {
             Config::load(
-                Some(ini.clone()),
+                Some(config_path.clone()),
                 Some(dir.path().join(name)),
                 Some(positions.clone()),
             )
@@ -829,8 +829,8 @@ mod tests {
         assert!(Desktop::new(&first).show_hidden(&first));
         assert!(!Desktop::new(&second).show_hidden(&second));
         assert_eq!(
-            fs::read_to_string(&ini).unwrap(),
-            "[Behavior]\nshow_hidden_files=false\n"
+            fs::read_to_string(&config_path).unwrap(),
+            "[behavior]\nshow_hidden_files=false\n"
         );
     }
 
@@ -840,7 +840,7 @@ mod tests {
         let mount_point = dir.path().join("External drive");
         fs::create_dir(&mount_point).unwrap();
         let config = Config::load(
-            Some(dir.path().join("missing.conf")),
+            Some(dir.path().join("missing.toml")),
             Some(dir.path().to_path_buf()),
             Some(dir.path().join("positions.json")),
         );

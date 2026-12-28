@@ -644,6 +644,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "unicode-segmentation",
  "wayland-client",
  "wayland-cursor",
