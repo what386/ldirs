@@ -9,7 +9,7 @@ description = "Desktop icons for Wayland layer-shell compositors"
 exclude = [".github", "scripts/", "ld-icons/"]
 
 [dependencies]
-cairo-rs = "0.18"
+cairo-rs = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 gtk = { version = "0.18", features = ["v3_24"] }
 gettext = "0.4"
