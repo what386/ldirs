@@ -19,7 +19,11 @@ use clap::Parser;
 use config::Config;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")"),
+    about
+)]
 struct Args {
     /// Directory to display instead of the XDG Desktop directory
     #[arg(long)]
