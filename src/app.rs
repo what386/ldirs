@@ -218,10 +218,12 @@ impl App {
         if let Some(name) = app.config.icon_theme.as_deref() {
             paint::set_icon_theme(Some(name));
         }
+
         if let Some(theme) = gtk::IconTheme::default() {
             let changed = app.icon_theme_changed.clone();
             theme.connect_changed(move |_| changed.set(true));
         }
+
         app.watch_directory();
         app
     }
@@ -277,8 +279,10 @@ impl App {
             if let Some(drag) = self.file_drag.take() {
                 drag.source.destroy();
             }
+
             self.dirty = true;
         }
+
         self.poll_file_operations();
         let now = Instant::now();
         if now >= self.next_check && self.gesture.is_none() && self.file_drag.is_none() {
@@ -348,6 +352,7 @@ impl App {
             {
                 self.selection_anchor = None;
             }
+
             if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
                 self.set_hover(None);
             }
@@ -369,6 +374,7 @@ impl App {
             self.artwork_revision = self.artwork_revision.wrapping_add(1);
             self.dirty = true;
         }
+
         if self.dirty {
             self.render(queue)?;
             self.render_rename(queue)?;
@@ -508,6 +514,7 @@ impl App {
             }
             _ => {}
         }
+
         self.dirty = true;
     }
 
@@ -517,12 +524,15 @@ impl App {
                 .selection_anchor
                 .filter(|id| self.desktop.get(*id).is_some())
                 .unwrap_or(id);
+
             let range = self
                 .desktop
                 .selection_range(anchor, id, &self.config, &self.screens);
+
             if !modifiers.control {
                 self.selected.clear();
             }
+
             self.selected.extend(range);
             self.selection_anchor = Some(anchor);
         } else {
@@ -534,6 +544,7 @@ impl App {
                 self.selected.clear();
                 self.selected.insert(id);
             }
+
             self.selection_anchor = Some(id);
         }
     }
@@ -572,6 +583,7 @@ impl App {
                     self.desktop.place_drop(&drop, &self.config, &self.screens);
             }
         }
+
         self.measure_labels();
         if self.save_positions_after_reload {
             self.desktop.save(&self.config, &self.screens);
@@ -646,6 +658,7 @@ impl App {
                 .filter(|icon| self.selected.contains(&icon.id))
                 .map(|icon| (icon.id, icon.at))
                 .collect();
+
             self.set_hover(None);
             self.last_click = None;
             if let Some((source, preview)) = self.start_file_drag(id, &origins, serial, queue) {
@@ -660,6 +673,7 @@ impl App {
                 self.dirty = true;
                 return;
             }
+
             self.gesture = Some(Gesture::Drag {
                 id,
                 start,
@@ -702,6 +716,7 @@ impl App {
                 } else {
                     self.selected.clear();
                 }
+
                 self.selected.extend(
                     self.desktop
                         .icons
@@ -767,19 +782,23 @@ impl App {
                 if count > 1 {
                     paint::drag_count(cr, count, &self.config)?;
                 }
+
                 Ok(())
             },
         )
         .ok();
+
         let source = self.clipboard.start_file_drag(
             paths,
             &layer.surface,
             preview.as_ref().map(|preview| &preview.surface),
             serial,
         )?;
+
         if let Some(preview) = &preview {
             preview.show();
         }
+
         Some((source, preview))
     }
 
@@ -805,9 +824,11 @@ impl App {
         let Some(drag) = &self.file_drag else {
             return;
         };
+
         let folder = location
             .and_then(|location| self.drop_point(location))
             .and_then(|at| self.folder_at(at, &drag.origins));
+
         if drag.folder != folder {
             self.file_drag.as_mut().unwrap().folder = folder;
             self.dirty = true;
@@ -818,6 +839,7 @@ impl App {
         let Some(drag) = &mut self.file_drag else {
             return false;
         };
+
         drag.folder = None;
         let id = drag.id;
         let start = drag.start;
@@ -831,6 +853,7 @@ impl App {
                 self.clipboard.finish_drop(false);
             }
         }
+
         self.dirty = true;
         true
     }
@@ -856,6 +879,7 @@ impl App {
                 .filter(|icon| origins.contains_key(&icon.id))
                 .map(|icon| icon.path.clone())
                 .collect();
+
             self.desktop.move_group(origins, [0; 2]);
             let paste = Paste::into_folder(paths, folder, action);
             let title = if action == DndAction::Move {
@@ -863,12 +887,14 @@ impl App {
             } else {
                 tr("Copy Into Folder")
             };
+
             self.start_file_operation(title, || paste.run());
             true
         } else {
             if let Some(at) = at {
                 self.desktop.move_group(origins, sub(at, start));
             }
+
             self.desktop
                 .drop_group(origins, id, &self.config, &self.screens);
             self.desktop.save(&self.config, &self.screens);
@@ -908,6 +934,7 @@ impl App {
         let Some(serial) = self.pointer_enter_serial else {
             return;
         };
+
         let shape = match &self.gesture {
             Some(Gesture::Drag {
                 folder: Some(_), ..
@@ -915,6 +942,7 @@ impl App {
             Some(Gesture::Drag { .. }) => Shape::Grabbing,
             _ => Shape::Default,
         };
+
         if self.cursor_shape == Some(shape) {
             return;
         }
@@ -929,6 +957,7 @@ impl App {
                 Shape::Grabbing => &["grabbing", "closedhand", "left_ptr"],
                 _ => &["left_ptr", "default"],
             };
+
             for name in names {
                 if let Some(cursor) = theme.get_cursor(name) {
                     let image = &cursor[0];
@@ -942,6 +971,7 @@ impl App {
                 }
             }
         }
+
         self.cursor_shape = Some(shape);
     }
 
@@ -1053,6 +1083,7 @@ impl App {
                     if end.is_none() && button == LEFT {
                         self.selected.clear();
                     }
+
                     if end.is_some() || button == LEFT {
                         self.selection_anchor = None;
                     }
@@ -1209,6 +1240,7 @@ impl App {
         if self.file_drag.is_none() && !self.can_receive_file_drop() {
             return None;
         }
+
         self.outputs.iter().find_map(|(&id, output)| {
             output
                 .layer
@@ -1222,6 +1254,7 @@ impl App {
         let folder = self
             .can_receive_file_drop()
             .then(|| self.config.desktop.clone());
+
         if let Err(error) = self.clipboard.drop_files(folder) {
             message(tr("Drop Files"), &error.to_string());
         }
@@ -1945,6 +1978,7 @@ impl App {
                                     self.config.selection_bg,
                                 )?;
                             }
+
                             Ok(())
                         }
                         TileKey::Band => paint::fill(cr, [0; 2], [1; 2], [0.15, 0.48, 0.90, 0.30]),

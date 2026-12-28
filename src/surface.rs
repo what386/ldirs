@@ -558,18 +558,22 @@ mod tests {
             desktop_keyboard_mode(Layer::Bottom, 3),
             KeyboardInteractivity::Exclusive
         );
+
         assert_eq!(
             desktop_keyboard_mode(Layer::Background, 3),
             KeyboardInteractivity::Exclusive
         );
+
         assert_eq!(
             desktop_keyboard_mode(Layer::Top, 3),
             KeyboardInteractivity::None
         );
+
         assert_eq!(
             desktop_keyboard_mode(Layer::Overlay, 3),
             KeyboardInteractivity::None
         );
+
         assert_eq!(
             desktop_keyboard_mode(Layer::Bottom, 4),
             KeyboardInteractivity::OnDemand

@@ -449,6 +449,7 @@ file_manager = "thunar --new-window"
                 .map(|channel| (channel * 255.0).round() as u8),
             [51, 133, 214, 220]
         );
+
         let example = include_str!("../example.toml");
         assert!(toml::from_str::<Table>(example).is_ok());
         fs::write(&path, example).unwrap();

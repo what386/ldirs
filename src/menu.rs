@@ -698,6 +698,7 @@ mod tests {
             .iter()
             .find(|row| matches!(row.item.action, Action::Folder))
             .unwrap();
+
         let folder_point = [more.rect.at[0] + 40, more.rect.at[1] + folder.top + 2];
         let point = [more.rect.at[0] + 40, more.rect.at[1] + hidden.top + 2];
         assert!(menu.motion(point));

@@ -715,6 +715,7 @@ mod tests {
         let icon = file_icon(&path, "text/plain")
             .downcast::<gio::ThemedIcon>()
             .unwrap();
+
         let names = icon.names();
         assert_eq!(names.first().map(|name| name.as_str()), Some("text-plain"));
         assert!(names.iter().all(|name| name != "application-x-zerosize"));
@@ -741,6 +742,7 @@ mod tests {
             let offset = y * stride + x * 4;
             u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()) >> 24
         };
+
         assert_eq!(alpha(10, 3), 255);
         assert_eq!(alpha(5, 8), 255);
         assert_eq!(alpha(10, 8), 0);

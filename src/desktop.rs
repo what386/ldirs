@@ -159,12 +159,14 @@ impl Icon {
                 .ok()
                 .and_then(|info| info.content_type())
                 .unwrap_or_else(|| "application/octet-stream".into());
+
             if meta.len() == 0 || gio::content_type_is_unknown(&kind) {
                 let (guessed, _) = gio::content_type_guess(path.file_name().map(Path::new), None);
                 if !gio::content_type_is_unknown(&guessed) {
                     kind = guessed;
                 }
             }
+
             kind.to_string()
         } else {
             "application/octet-stream".into()
@@ -473,6 +475,7 @@ impl Desktop {
         icons.sort_by_cached_key(|icon| {
             let screen = screen_for(add(icon.at, center_offset), screens)
                 .map(|screen| (screen.rect.at, screen.id));
+
             (screen, grid_order(icon.at, config.grid.horizontal), icon.id)
         });
         let anchor_index = icons.iter().position(|icon| icon.id == anchor);
@@ -610,11 +613,13 @@ impl Desktop {
             .filter(|(_, icon)| !icon.drive)
             .map(|(index, icon)| (&icon.path, index))
             .collect();
+
         let incoming: Vec<_> = drop
             .paths
             .iter()
             .filter_map(|path| indices.get(path).copied())
             .collect();
+
         let incoming_set: HashSet<_> = incoming.iter().copied().collect();
         let mut occupied: Vec<_> = self
             .icons
@@ -630,24 +635,29 @@ impl Desktop {
             sub(add(screen.rect.at, drop.location.local), icon_center),
             size,
         );
+
         for &index in &incoming {
             let available = |at| {
                 !occupied
                     .iter()
                     .any(|other| other.intersects(Rect { at, size }))
             };
+
             let at = if config.placement == Placement::Free && available(target) {
                 Some(target)
             } else {
                 nearest_slot(std::slice::from_ref(screen), config, target, available)
                     .or_else(|| nearest_slot(screens, config, target, available))
             };
+
             let icon = &mut self.icons[index];
             if let Some(at) = at {
                 icon.at = at;
             }
+
             occupied.push(icon.rect(config));
         }
+
         !incoming.is_empty()
     }
 
@@ -912,11 +922,13 @@ mod tests {
         for name in ["a", "b", "c", "d"] {
             fs::write(workspace.join(name), "file").unwrap();
         }
+
         let mut config = Config::load(
             Some(directory.path().join("missing.toml")),
             Some(workspace),
             Some(directory.path().join("positions.json")),
         );
+
         let screens = [screen()];
         let mut desktop = Desktop::new(&config);
         desktop.reload(&config, &screens, false);
@@ -924,12 +936,14 @@ mod tests {
         for (icon, at) in desktop.icons.iter_mut().zip(positions) {
             icon.at = at;
         }
+
         let ids: Vec<_> = desktop.icons.iter().map(|icon| icon.id).collect();
 
         assert_eq!(
             desktop.selection_range(ids[1], ids[0], &config, &screens),
             [ids[0], ids[2], ids[1]]
         );
+
         config.grid.horizontal = true;
         assert_eq!(
             desktop.selection_range(ids[0], ids[2], &config, &screens),
@@ -954,6 +968,7 @@ mod tests {
             Some(desktop_path),
             Some(directory.path().join("positions.json")),
         );
+
         let screens = [screen()];
         let grid = CellGrid::new(&screens[0], &config);
         let mut desktop = Desktop::new(&config);
@@ -973,6 +988,7 @@ mod tests {
             },
             paths: vec![first.clone(), second.clone()],
         };
+
         assert!(desktop.place_drop(&drop, &config, &screens));
         desktop.save(&config, &screens);
 
@@ -986,6 +1002,7 @@ mod tests {
                 .unwrap()
                 .at
         };
+
         assert_eq!(at(&first), target);
         assert_eq!(at(&second), grid.point([2, 3]));
         assert_eq!(at(&existing), existing_at);

@@ -117,6 +117,7 @@ impl FileSelection {
                             .is_none_or(|host| host.eq_ignore_ascii_case("localhost"))
                 })
                 .ok_or_else(|| "Only local files can be dropped on the desktop".to_owned())?;
+
             if seen.insert(path.clone()) {
                 paths.push(path);
             }
@@ -125,6 +126,7 @@ impl FileSelection {
         if paths.is_empty() {
             return Err("The drop contains no files".into());
         }
+
         Ok(Self {
             cut: action == DndAction::Move,
             paths,
@@ -301,11 +303,13 @@ impl Clipboard {
         if let Some(device) = self.control_device.take() {
             device.destroy();
         }
+
         if let Some(device) = self.core_device.take()
             && device.version() >= 2
         {
             device.release();
         }
+
         self.control_device = self
             .control_manager
             .as_ref()
@@ -502,9 +506,11 @@ impl Clipboard {
         let (Some(offer), Some(folder)) = (self.drag_offer.take(), folder) else {
             return Ok(());
         };
+
         let Some(action) = offer.action() else {
             return Ok(());
         };
+
         let files = ClipboardRead::request(|fd| offer.receive(fd))?;
         self.pending = Some(PendingPaste {
             folder,
@@ -533,6 +539,7 @@ impl Clipboard {
             PendingSource::Clipboard { .. } => "Paste",
             PendingSource::Drop { .. } => "Drop Files",
         };
+
         let ready = pending.files.poll().and_then(|files| {
             let flag = match &mut pending.source {
                 PendingSource::Clipboard { kde_cut, .. } => {
@@ -540,6 +547,7 @@ impl Clipboard {
                 }
                 PendingSource::Drop { .. } => true,
             };
+
             Ok(files && flag)
         });
 
@@ -549,6 +557,7 @@ impl Clipboard {
             Err(error) => Some(error.to_string()),
             Ok(true) => None,
         };
+
         let pending = self.pending.take().unwrap();
         if let Some(error) = error {
             return Some((title, Err(error)));
@@ -579,6 +588,7 @@ impl Clipboard {
                 })
             }
         };
+
         Some((title, paste))
     }
 
@@ -672,12 +682,14 @@ impl Paste {
             (true, PasteOrigin::Drop(_)) => TransferMode::DropMove,
             (true, _) => TransferMode::Move,
         };
+
         for path in self.selection.paths {
             match transfer(&path, &self.folder, mode) {
                 Ok(destination) => {
                     if self.selection.cut {
                         result.moved.push(path);
                     }
+
                     if let Some(drop) = &mut result.dropped {
                         drop.paths.push(destination);
                     }
@@ -726,6 +738,7 @@ fn transfer(
         } else if mode == TransferMode::DropMove {
             return Err(io::Error::other("The file is already in the drop destination").into());
         }
+
         return Ok(folder.join(filename));
     }
 
@@ -871,6 +884,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                     screen,
                     local: [x.floor() as i32, y.floor() as i32],
                 });
+
                 state.clipboard.drag_enter(id, serial, location);
                 state.update_file_drag_target(state.clipboard.drag_location());
             }
@@ -881,6 +895,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                 if let Some(offer) = &mut state.clipboard.drag_offer {
                     offer.location.local = [x.floor() as i32, y.floor() as i32];
                 }
+
                 state.update_file_drag_target(state.clipboard.drag_location());
             }
             wl_data_device::Event::Leave if current => {

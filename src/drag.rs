@@ -46,15 +46,18 @@ impl DropOffer {
                 .data::<OfferData>()
                 .is_some_and(|data| data.mimes.lock().unwrap().contains(URI_LIST))
         });
+
         let Some(location) = location else {
             proxy.accept(serial, None);
             proxy.destroy();
             return None;
         };
+
         proxy.accept(serial, Some(URI_LIST.into()));
         if proxy.version() >= 3 {
             proxy.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
         }
+
         Some(Self { proxy, location })
     }
 
