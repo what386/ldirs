@@ -238,8 +238,7 @@ impl Menu {
         }
 
         items.extend([
-            Item::new("Open Desktop Folder", Action::Folder).separate(),
-            Item::new("Sort", Action::Submenu(Submenu::Sort)),
+            Item::new("Sort", Action::Submenu(Submenu::Sort)).separate(),
             Item::new("More", Action::Submenu(Submenu::More)),
         ]);
         if options.clicked_item {
@@ -368,7 +367,7 @@ impl Menu {
             Submenu::More => {
                 let mut hidden = Item::new("Show Hidden Files", Action::Hidden);
                 hidden.checked = self.show_hidden;
-                let mut items = vec![hidden];
+                let mut items = vec![hidden, Item::new("Open Desktop Folder", Action::Folder)];
                 if self.item_menu {
                     items.push(Item::new("New Folder", Action::NewFolder).separate());
                 }
@@ -666,7 +665,7 @@ mod tests {
                 .main
                 .rows
                 .iter()
-                .any(|row| matches!(row.item.action, Action::Hidden))
+                .any(|row| matches!(row.item.action, Action::Hidden | Action::Folder))
         );
 
         let main_point =
@@ -694,9 +693,16 @@ mod tests {
 
         assert!(hidden.item.checked);
         assert!(more.rect.at[0] < menu.main.rect.at[0]);
+        let folder = more
+            .rows
+            .iter()
+            .find(|row| matches!(row.item.action, Action::Folder))
+            .unwrap();
+        let folder_point = [more.rect.at[0] + 40, more.rect.at[1] + folder.top + 2];
         let point = [more.rect.at[0] + 40, more.rect.at[1] + hidden.top + 2];
         assert!(menu.motion(point));
         assert!(matches!(menu.action(point), Some(Action::Hidden)));
+        assert!(matches!(menu.action(folder_point), Some(Action::Folder)));
 
         assert!(menu.motion(main_point(&menu, Submenu::Sort)));
         let (_, Some((Submenu::Sort, sort))) = menu.panels() else {
