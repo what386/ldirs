@@ -65,6 +65,17 @@ pub struct Screen {
     pub rect: Rect,
 }
 
+#[derive(Clone, Copy)]
+pub struct DropLocation {
+    pub screen: u32,
+    pub local: Point,
+}
+
+pub struct DroppedItems {
+    pub location: DropLocation,
+    pub paths: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Position {
     x: f64,
@@ -139,7 +150,7 @@ impl Icon {
         let kind = if directory {
             "inode/directory".into()
         } else if meta.is_file() {
-            gio::File::for_path(&path)
+            let mut kind = gio::File::for_path(&path)
                 .query_info(
                     "standard::content-type",
                     gio::FileQueryInfoFlags::NONE,
@@ -147,10 +158,14 @@ impl Icon {
                 )
                 .ok()
                 .and_then(|info| info.content_type())
-                .map_or_else(
-                    || "application/octet-stream".into(),
-                    |kind| kind.to_string(),
-                )
+                .unwrap_or_else(|| "application/octet-stream".into());
+            if meta.len() == 0 || gio::content_type_is_unknown(&kind) {
+                let (guessed, _) = gio::content_type_guess(path.file_name().map(Path::new), None);
+                if !gio::content_type_is_unknown(&guessed) {
+                    kind = guessed;
+                }
+            }
+            kind.to_string()
         } else {
             "application/octet-stream".into()
         };
@@ -554,6 +569,62 @@ impl Desktop {
         }
     }
 
+    pub fn place_drop(&mut self, drop: &DroppedItems, config: &Config, screens: &[Screen]) -> bool {
+        let Some(screen) = screens
+            .iter()
+            .find(|screen| screen.id == drop.location.screen)
+        else {
+            return false;
+        };
+
+        let indices: HashMap<_, _> = self
+            .icons
+            .iter()
+            .enumerate()
+            .filter(|(_, icon)| !icon.drive)
+            .map(|(index, icon)| (&icon.path, index))
+            .collect();
+        let incoming: Vec<_> = drop
+            .paths
+            .iter()
+            .filter_map(|path| indices.get(path).copied())
+            .collect();
+        let incoming_set: HashSet<_> = incoming.iter().copied().collect();
+        let mut occupied: Vec<_> = self
+            .icons
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !incoming_set.contains(index))
+            .map(|(_, icon)| icon.rect(config))
+            .collect();
+
+        let size = config.tile_size();
+        let icon_center = add(config.icon_offset(), [config.icon_size / 2; 2]);
+        let target = screen.rect.clamp(
+            sub(add(screen.rect.at, drop.location.local), icon_center),
+            size,
+        );
+        for &index in &incoming {
+            let available = |at| {
+                !occupied
+                    .iter()
+                    .any(|other| other.intersects(Rect { at, size }))
+            };
+            let at = if config.placement == Placement::Free && available(target) {
+                Some(target)
+            } else {
+                nearest_slot(std::slice::from_ref(screen), config, target, available)
+                    .or_else(|| nearest_slot(screens, config, target, available))
+            };
+            let icon = &mut self.icons[index];
+            if let Some(at) = at {
+                icon.at = at;
+            }
+            occupied.push(icon.rect(config));
+        }
+        !incoming.is_empty()
+    }
+
     fn position(icon: &Icon, config: &Config, screens: &[Screen]) -> Position {
         let screen = screen_for(add(icon.at, config.tile_size().map(|v| v / 2)), screens);
         let graphic = add(icon.at, config.icon_offset());
@@ -770,6 +841,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_files_with_known_extensions_keep_their_file_type() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("hello.txt", "text/plain"),
+            ("image.png", "image/png"),
+            ("no-extension", "application/x-zerosize"),
+        ] {
+            let path = directory.path().join(name);
+            fs::write(&path, []).unwrap();
+            assert_eq!(Icon::file(path).unwrap().kind, expected);
+        }
+    }
+
+    #[test]
     fn automatic_and_drag_placement_share_the_same_grid() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::load(Some(dir.path().join("missing.toml")), None, None);
@@ -787,6 +872,60 @@ mod tests {
             distance(first, next),
             config.tile_size()[0].min(config.tile_size()[1]) as u32
         );
+    }
+
+    #[test]
+    fn external_drop_snaps_to_nearby_free_cells_and_saves_positions() {
+        let directory = tempfile::tempdir().unwrap();
+        let desktop_path = directory.path().join("desktop");
+        fs::create_dir(&desktop_path).unwrap();
+        let existing = desktop_path.join("existing.txt");
+        let first = desktop_path.join("first.txt");
+        let second = desktop_path.join("second.txt");
+        for path in [&existing, &first, &second] {
+            fs::write(path, "text").unwrap();
+        }
+
+        let config = Config::load(
+            Some(directory.path().join("missing.toml")),
+            Some(desktop_path),
+            Some(directory.path().join("positions.json")),
+        );
+        let screens = [screen()];
+        let grid = CellGrid::new(&screens[0], &config);
+        let mut desktop = Desktop::new(&config);
+        desktop.reload(&config, &screens, false);
+        let existing_at = grid.point([2, 1]);
+        desktop
+            .icons
+            .iter_mut()
+            .find(|icon| icon.path == existing)
+            .unwrap()
+            .at = existing_at;
+        let target = grid.point([2, 2]);
+        let drop = DroppedItems {
+            location: DropLocation {
+                screen: screens[0].id,
+                local: add(add(target, config.icon_offset()), [config.icon_size / 2; 2]),
+            },
+            paths: vec![first.clone(), second.clone()],
+        };
+        assert!(desktop.place_drop(&drop, &config, &screens));
+        desktop.save(&config, &screens);
+
+        let mut reloaded = Desktop::new(&config);
+        reloaded.reload(&config, &screens, false);
+        let at = |path| {
+            reloaded
+                .icons
+                .iter()
+                .find(|icon| &icon.path == path)
+                .unwrap()
+                .at
+        };
+        assert_eq!(at(&first), target);
+        assert_eq!(at(&second), grid.point([2, 3]));
+        assert_eq!(at(&existing), existing_at);
     }
 
     #[test]

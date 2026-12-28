@@ -11,7 +11,10 @@ use std::{
 use gtk::{gio, glib, prelude::*};
 use wayland_client::{
     Proxy, QueueHandle,
-    protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface},
+    protocol::{
+        wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_pointer, wl_seat,
+        wl_surface,
+    },
 };
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{
@@ -26,7 +29,11 @@ use crate::{
     Args,
     clipboard::{Clipboard, FileSelection, Paste, PasteResult},
     config::Config,
-    desktop::{Desktop, Icon, Point, Rect, Screen, add, open_path, screen_for, sub},
+    desktop::{
+        Desktop, DropLocation, DroppedItems, Icon, Point, Rect, Screen, add, open_path, screen_for,
+        sub,
+    },
+    drag::DragPreview,
     drives::DriveWatch,
     i18n::tr,
     menu::{self, Action, Menu},
@@ -46,6 +53,7 @@ enum Gesture {
         id: u64,
         start: Point,
         origins: HashMap<u64, Point>,
+        serial: u32,
     },
     Drag {
         id: u64,
@@ -59,6 +67,15 @@ enum Gesture {
         button: u32,
         original: HashSet<u64>,
     },
+}
+
+struct FileDrag {
+    source: wl_data_source::WlDataSource,
+    _preview: Option<DragPreview>,
+    id: u64,
+    start: Point,
+    origins: HashMap<u64, Point>,
+    folder: Option<u64>,
 }
 
 pub struct App {
@@ -79,6 +96,7 @@ pub struct App {
     pub clipboard: Clipboard,
     pub input_serial: u32,
     transfer: Option<(&'static str, mpsc::Receiver<PasteResult>)>,
+    pending_drops: Vec<DroppedItems>,
     save_positions_after_reload: bool,
     pub keyboard_focused: bool,
     pub reload_layout: bool,
@@ -96,11 +114,13 @@ pub struct App {
     tooltip: bool,
     position: Option<Point>,
     gesture: Option<Gesture>,
+    file_drag: Option<FileDrag>,
     last_click: Option<(u64, u32, Point)>,
     grace: Option<Instant>,
     menu: Option<Menu>,
     menu_revision: u64,
     artwork_revision: u64,
+    icon_theme_changed: Rc<Cell<bool>>,
     drive_watch: Option<DriveWatch>,
     files_changed: Rc<Cell<bool>>,
     reload_files: bool,
@@ -141,6 +161,7 @@ impl App {
             clipboard,
             input_serial: 0,
             transfer: None,
+            pending_drops: Vec::new(),
             save_positions_after_reload: false,
             keyboard_focused: false,
             reload_layout: true,
@@ -158,11 +179,13 @@ impl App {
             tooltip: false,
             position: None,
             gesture: None,
+            file_drag: None,
             last_click: None,
             grace: None,
             menu: None,
             menu_revision: 0,
             artwork_revision: 0,
+            icon_theme_changed: Rc::new(Cell::new(false)),
             files_changed: Rc::new(Cell::new(false)),
             reload_files: true,
             directory_watch: None,
@@ -171,6 +194,13 @@ impl App {
             delete_rx,
         };
 
+        if let Some(name) = app.config.icon_theme.as_deref() {
+            paint::set_icon_theme(Some(name));
+        }
+        if let Some(theme) = gtk::IconTheme::default() {
+            let changed = app.icon_theme_changed.clone();
+            theme.connect_changed(move |_| changed.set(true));
+        }
         app.watch_directory();
         app
     }
@@ -219,12 +249,18 @@ impl App {
 
     pub fn tick(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
         self.sync_outputs(queue)?;
-        self.dirty |= self
+        if self
             .clipboard
-            .set_seat(self.seat.as_ref().map(|(_, seat)| seat));
+            .set_seat(self.seat.as_ref().map(|(_, seat)| seat))
+        {
+            if let Some(drag) = self.file_drag.take() {
+                drag.source.destroy();
+            }
+            self.dirty = true;
+        }
         self.poll_file_operations();
         let now = Instant::now();
-        if now >= self.next_check && self.gesture.is_none() {
+        if now >= self.next_check && self.gesture.is_none() && self.file_drag.is_none() {
             self.next_check = now + Duration::from_secs(1);
             let config_stamp = stamp(&self.config.path);
             if config_stamp != self.config_stamp {
@@ -272,7 +308,12 @@ impl App {
             self.dirty = true;
         }
 
-        if self.reload_files && self.gesture.is_none() && !self.screens.is_empty() {
+        if self.reload_files
+            && self.gesture.is_none()
+            && self.file_drag.is_none()
+            && !self.screens.is_empty()
+            && !self.clipboard.is_dropping()
+        {
             self.reload_desktop(false);
             self.reload_files = false;
             self.dirty = true;
@@ -297,6 +338,10 @@ impl App {
         }
 
         self.update_cursor();
+        if self.icon_theme_changed.replace(false) {
+            self.artwork_revision = self.artwork_revision.wrapping_add(1);
+            self.dirty = true;
+        }
         if self.dirty {
             self.render(queue)?;
             self.render_rename(queue)?;
@@ -324,6 +369,7 @@ impl App {
 
         let appearance_changed = label_changed
             || self.config.icon_size != previous.icon_size
+            || self.config.icon_theme != previous.icon_theme
             || self.config.emblems != previous.emblems
             || self.config.label_bg != previous.label_bg
             || self.config.hover_bg != previous.hover_bg
@@ -331,6 +377,10 @@ impl App {
             || self.config.text != previous.text
             || self.config.tooltip_bg != previous.tooltip_bg
             || self.config.ui_size != previous.ui_size;
+
+        if self.config.icon_theme != previous.icon_theme {
+            paint::set_icon_theme(self.config.icon_theme.as_deref());
+        }
 
         if self.config.show_drives != previous.show_drives {
             self.drive_watch = self.config.show_drives.then(DriveWatch::new);
@@ -429,6 +479,12 @@ impl App {
 
     fn reload_desktop(&mut self, reflow: bool) {
         self.desktop.reload(&self.config, &self.screens, reflow);
+        if !self.screens.is_empty() {
+            for drop in self.pending_drops.drain(..) {
+                self.save_positions_after_reload |=
+                    self.desktop.place_drop(&drop, &self.config, &self.screens);
+            }
+        }
         self.measure_labels();
         if self.save_positions_after_reload {
             self.desktop.save(&self.config, &self.screens);
@@ -457,7 +513,7 @@ impl App {
             .map(|icon| icon.id)
     }
 
-    pub fn motion(&mut self, local: Point) {
+    pub fn motion(&mut self, local: Point, queue: &QueueHandle<Self>) {
         self.pointer_local = local;
         let Some(screen) = self
             .screens
@@ -473,7 +529,7 @@ impl App {
         }
 
         self.position = Some(at);
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.file_drag.is_some() {
             return;
         }
 
@@ -484,16 +540,33 @@ impl App {
 
         if let Some(Gesture::Press { start, .. }) = &self.gesture
             && sub(at, *start).iter().any(|v| v.abs_diff(0) >= 5)
-            && let Some(Gesture::Press { id, start, origins }) = self.gesture.take()
+            && let Some(Gesture::Press {
+                id,
+                start,
+                origins,
+                serial,
+            }) = self.gesture.take()
         {
+            self.set_hover(None);
+            self.last_click = None;
+            if let Some((source, preview)) = self.start_file_drag(id, &origins, serial, queue) {
+                self.file_drag = Some(FileDrag {
+                    source,
+                    _preview: preview,
+                    id,
+                    start,
+                    origins,
+                    folder: None,
+                });
+                self.dirty = true;
+                return;
+            }
             self.gesture = Some(Gesture::Drag {
                 id,
                 start,
                 origins,
                 folder: None,
             });
-            self.set_hover(None);
-            self.last_click = None;
         }
 
         let folder_target = match &self.gesture {
@@ -540,6 +613,158 @@ impl App {
                         .map(|delay| Instant::now() + delay);
                 }
             }
+        }
+    }
+
+    fn start_file_drag(
+        &self,
+        id: u64,
+        origins: &HashMap<u64, Point>,
+        serial: u32,
+        queue: &QueueHandle<Self>,
+    ) -> Option<(wl_data_source::WlDataSource, Option<DragPreview>)> {
+        let output = self.outputs.get(&self.pointer_screen?)?;
+        let layer = output.layer.as_ref()?;
+        let anchor = self.desktop.get(id)?;
+        let paths = self
+            .desktop
+            .icons
+            .iter()
+            .filter(|icon| origins.contains_key(&icon.id))
+            .map(|icon| (!icon.drive).then(|| icon.path.clone()))
+            .collect::<Option<Vec<_>>>()?;
+
+        let scale = output.scale().div_ceil(120) as i32;
+        let count = paths.len();
+        let icon = paint::load_icon(anchor, self.config.icon_size, scale);
+        let emblem = paint::load_emblem(anchor, &self.config, scale);
+        let preview = DragPreview::new(
+            self.globals.as_ref()?,
+            queue,
+            self.config.tile_size(),
+            scale,
+            |cr| {
+                paint::icon(
+                    cr,
+                    anchor,
+                    &self.icon_labels[&id],
+                    &self.config,
+                    paint::IconAppearance {
+                        state: 2,
+                        cut: false,
+                        editor: None,
+                    },
+                    (&icon, &emblem),
+                )?;
+                if count > 1 {
+                    paint::drag_count(cr, count, &self.config)?;
+                }
+                Ok(())
+            },
+        )
+        .ok();
+        let source = self.clipboard.start_file_drag(
+            paths,
+            &layer.surface,
+            preview.as_ref().map(|preview| &preview.surface),
+            serial,
+        )?;
+        if let Some(preview) = &preview {
+            preview.show();
+        }
+        Some((source, preview))
+    }
+
+    pub fn finish_file_drag(&mut self, source: &wl_data_source::WlDataSource) {
+        if self
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source == *source)
+        {
+            self.file_drag = None;
+            self.dirty = true;
+        }
+    }
+
+    fn drop_point(&self, location: DropLocation) -> Option<Point> {
+        self.screens
+            .iter()
+            .find(|screen| screen.id == location.screen)
+            .map(|screen| add(screen.rect.at, location.local))
+    }
+
+    pub fn update_file_drag_target(&mut self, location: Option<DropLocation>) {
+        let Some(drag) = &self.file_drag else {
+            return;
+        };
+        let folder = location
+            .and_then(|location| self.drop_point(location))
+            .and_then(|at| self.folder_at(at, &drag.origins));
+        if drag.folder != folder {
+            self.file_drag.as_mut().unwrap().folder = folder;
+            self.dirty = true;
+        }
+    }
+
+    pub fn receive_local_file_drop(&mut self) -> bool {
+        let Some(drag) = &mut self.file_drag else {
+            return false;
+        };
+        drag.folder = None;
+        let id = drag.id;
+        let start = drag.start;
+        let origins = std::mem::take(&mut drag.origins);
+        if let Some((location, action)) = self.clipboard.take_local_drop() {
+            if let Some(at) = self.drop_point(location) {
+                if !self.drop_icon_group(id, start, &origins, Some(at), action) {
+                    self.clipboard.finish_drop(true);
+                }
+            } else {
+                self.clipboard.finish_drop(false);
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn drop_icon_group(
+        &mut self,
+        id: u64,
+        start: Point,
+        origins: &HashMap<u64, Point>,
+        at: Option<Point>,
+        action: DndAction,
+    ) -> bool {
+        let target = at
+            .and_then(|at| self.folder_at(at, origins))
+            .and_then(|folder| self.desktop.get(folder))
+            .map(|icon| icon.path.clone());
+
+        if let Some(folder) = target {
+            let paths = self
+                .desktop
+                .icons
+                .iter()
+                .filter(|icon| origins.contains_key(&icon.id))
+                .map(|icon| icon.path.clone())
+                .collect();
+            self.desktop.move_group(origins, [0; 2]);
+            let paste = Paste::into_folder(paths, folder, action);
+            let title = if action == DndAction::Move {
+                tr("Move Into Folder")
+            } else {
+                tr("Copy Into Folder")
+            };
+            self.start_file_operation(title, || paste.run());
+            true
+        } else {
+            if let Some(at) = at {
+                self.desktop.move_group(origins, sub(at, start));
+            }
+            self.desktop
+                .drop_group(origins, id, &self.config, &self.screens);
+            self.desktop.save(&self.config, &self.screens);
+            false
         }
     }
 
@@ -636,6 +861,10 @@ impl App {
     }
 
     pub fn button(&mut self, button: u32, pressed: bool, timestamp: u32) {
+        if self.file_drag.is_some() {
+            return;
+        }
+
         if self.args.verbose {
             eprintln!(
                 "pointer {button:#x} {} {:?}",
@@ -695,30 +924,10 @@ impl App {
                         self.last_click = Some((id, timestamp, start));
                     }
                 }
-                Some(Gesture::Drag { id, origins, .. }) => {
-                    let target = self
-                        .position
-                        .and_then(|at| self.folder_at(at, &origins))
-                        .and_then(|folder| self.desktop.get(folder))
-                        .map(|icon| icon.path.clone());
-
-                    if let Some(folder) = target {
-                        let paths = self
-                            .desktop
-                            .icons
-                            .iter()
-                            .filter(|icon| origins.contains_key(&icon.id))
-                            .map(|icon| icon.path.clone())
-                            .collect();
-
-                        self.desktop.move_group(&origins, [0; 2]);
-                        let paste = Paste::move_into(paths, folder);
-                        self.start_file_operation(tr("Move Into Folder"), || paste.run());
-                    } else {
-                        self.desktop
-                            .drop_group(&origins, id, &self.config, &self.screens);
-                        self.desktop.save(&self.config, &self.screens);
-                    }
+                Some(Gesture::Drag {
+                    id, start, origins, ..
+                }) => {
+                    self.drop_icon_group(id, start, &origins, self.position, DndAction::Move);
                 }
                 _ => {}
             }
@@ -844,6 +1053,7 @@ impl App {
                         id,
                         start: at,
                         origins,
+                        serial: self.input_serial,
                     });
                 }
             } else {
@@ -889,14 +1099,17 @@ impl App {
         self.desktop_stamp.is_some() && self.rename.is_none() && !self.file_operation_busy()
     }
 
-    pub fn accepts_file_drop(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.can_receive_file_drop()
-            && self.outputs.values().any(|output| {
-                output
-                    .layer
-                    .as_ref()
-                    .is_some_and(|layer| layer.surface == *surface)
-            })
+    pub fn file_drop_screen(&self, surface: &wl_surface::WlSurface) -> Option<u32> {
+        if self.file_drag.is_none() && !self.can_receive_file_drop() {
+            return None;
+        }
+        self.outputs.iter().find_map(|(&id, output)| {
+            output
+                .layer
+                .as_ref()
+                .filter(|layer| layer.surface == *surface)
+                .map(|_| id)
+        })
     }
 
     pub fn receive_file_drop(&mut self) {
@@ -953,6 +1166,7 @@ impl App {
 
                     self.clipboard.finish(&result, self.input_serial);
                     self.clipboard.finish_drop(result.errors.is_empty());
+                    self.pending_drops.extend(result.dropped);
                     self.reload_files = true;
                     self.dirty = true;
                     if !result.errors.is_empty() {
@@ -1384,7 +1598,7 @@ impl App {
             Some(Gesture::Drag {
                 origins, folder, ..
             }) => (Some(origins), *folder),
-            _ => (None, None),
+            _ => (None, self.file_drag.as_ref().and_then(|drag| drag.folder)),
         };
 
         let panels = self.menu.as_ref().map(|menu| (menu.screen, menu.panels()));

@@ -11,6 +11,8 @@
 [appearance]
 # Icon size in logical pixels (16–256).
 icon_size = 64
+# Defaults to the system GTK icon theme. Use an installed theme name to override it.
+# icon_theme = "breeze-dark"
 # Filename text size in logical pixels (8–48).
 label_font_size = 14
 # Font family or Pango font description. Defaults to the GTK font.

@@ -54,12 +54,14 @@ tooltip_delay_ms = "off"
 - Add `directory = "~/Projects"` under `[desktop]` to always show a different folder.
 - Add `placement = "free"` under `[layout]` to place icons anywhere on the desktop.
 - Change `spacing = [horizontal, vertical]` under `[layout]` to adjust the grid in logical pixels. To apply the new spacing to icons already on the desktop, right-click the desktop and choose **Sort → Clean up Grid**.
+- File and folder icons use the system GTK icon theme. To select a specific installed theme, add `icon_theme = "breeze-dark"` under `[appearance]`, using the theme name you want.
 
 ## Use the desktop
 
 - **Open** an item by double-clicking it. To choose an app for a file, use **Open With…** from its right-click menu.
 - **Move** items by dragging them. Drop them on a highlighted folder icon to move them inside.
-- **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead.
+- **Drag files into another app** to copy, move, or open them as supported by that app.
+- **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead. Icons snap to the nearest free grid cells by default. In free placement, the first icon can land directly at the drop point if there is room.
 - **Select multiple items** by holding Shift and dragging a rectangle. If your compositor keeps keyboard focus elsewhere, click an icon first and then drag on empty space.
 - **Create a folder** with **New Folder** in the desktop menu or under **More** on an item. The new folder is selected for inline rename.
 - **Move to Trash** from the right-click menu. **More → Delete Permanently…** asks for confirmation.

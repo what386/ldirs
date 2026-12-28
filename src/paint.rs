@@ -30,6 +30,28 @@ pub fn drop_target(cr: &Context, rect: Rect, accent: Color) -> Result<(), cairo:
     cr.stroke()
 }
 
+pub fn drag_count(cr: &Context, count: usize, config: &Config) -> Result<(), cairo::Error> {
+    let caption = layout(cr, &count.to_string(), config, 12.0);
+    let (width, height) = caption.pixel_size();
+    let [x, y] = config.icon_offset();
+    let [badge_width, badge_height] = [width + 8, height + 4];
+    let at = [x + config.icon_size - badge_width, y];
+    fill(
+        cr,
+        at,
+        [badge_width, badge_height],
+        [0.08, 0.13, 0.20, 0.95],
+    )?;
+    text(
+        cr,
+        &caption,
+        f64::from(at[0] + 4),
+        f64::from(at[1] + 2),
+        [1.0; 4],
+    );
+    Ok(())
+}
+
 fn font(config: &Config, size: f64) -> pango::FontDescription {
     let mut font = pango::FontDescription::from_string(
         config.label_font.as_deref().unwrap_or(&config.ui_font),
@@ -292,6 +314,30 @@ fn themed(icon: &gio::Icon, size: i32, scale: i32) -> Option<Pixbuf> {
         .ok()
 }
 
+pub fn set_icon_theme(name: Option<&str>) {
+    if let Some(settings) = gtk::Settings::default() {
+        if let Some(name) = name {
+            settings.set_gtk_icon_theme_name(Some(name));
+        } else {
+            settings.reset_property("gtk-icon-theme-name");
+        }
+    }
+}
+
+fn file_icon(path: &Path, kind: &str) -> gio::Icon {
+    gio::File::for_path(path)
+        .query_info(
+            "standard::icon,standard::content-type",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        // Keep the filename-based type when GIO reports a generic icon for an empty file.
+        .filter(|info| info.content_type().as_deref() == Some(kind))
+        .and_then(|info| info.icon())
+        .unwrap_or_else(|| gio::content_type_get_icon(kind))
+}
+
 pub fn load_icon(icon: &Icon, size: i32, scale: i32) -> Option<Pixbuf> {
     if icon.kind.starts_with("image/")
         && let Ok(image) = Pixbuf::from_file_at_scale(&icon.path, size * scale, size * scale, true)
@@ -299,23 +345,29 @@ pub fn load_icon(icon: &Icon, size: i32, scale: i32) -> Option<Pixbuf> {
         return Some(image);
     }
 
-    let gio_icon = if icon.drive {
+    let system_icon = if icon.drive {
         gio::ThemedIcon::from_names(&["drive-removable-media", "drive-harddisk"]).upcast()
     } else if let Some(app_icon) = icon.launcher.as_ref().and_then(AppInfoExt::icon) {
         app_icon
     } else {
-        gio::content_type_get_icon(&icon.kind)
+        file_icon(&icon.path, &icon.kind)
     };
 
-    themed(&gio_icon, size, scale).or_else(|| {
-        let name = if icon.kind == "inode/directory" {
-            "folder"
-        } else {
-            "text-x-generic"
-        };
+    themed(&system_icon, size, scale)
+        .or_else(|| {
+            (!icon.drive)
+                .then(|| themed(&gio::content_type_get_icon(&icon.kind), size, scale))
+                .flatten()
+        })
+        .or_else(|| {
+            let name = if icon.kind == "inode/directory" {
+                "folder"
+            } else {
+                "text-x-generic"
+            };
 
-        themed(&gio::ThemedIcon::new(name).upcast(), size, scale)
-    })
+            themed(&gio::ThemedIcon::new(name).upcast(), size, scale)
+        })
 }
 
 pub fn load_emblem(icon: &Icon, config: &Config, scale: i32) -> Option<Pixbuf> {
@@ -652,6 +704,20 @@ mod tests {
         );
 
         assert!(label.highlight.size[0] < config.tile_size()[0]);
+    }
+
+    #[test]
+    fn empty_text_file_uses_the_text_mime_icon() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hello.txt");
+        std::fs::write(&path, []).unwrap();
+
+        let icon = file_icon(&path, "text/plain")
+            .downcast::<gio::ThemedIcon>()
+            .unwrap();
+        let names = icon.names();
+        assert_eq!(names.first().map(|name| name.as_str()), Some("text-plain"));
+        assert!(names.iter().all(|name| name != "application-x-zerosize"));
     }
 
     #[test]

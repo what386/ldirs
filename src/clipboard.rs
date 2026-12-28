@@ -3,9 +3,12 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +19,7 @@ use wayland_client::{
     protocol::{
         wl_data_device,
         wl_data_device_manager::{self, DndAction},
-        wl_data_offer, wl_data_source, wl_seat,
+        wl_data_offer, wl_data_source, wl_seat, wl_surface,
     },
 };
 use wayland_protocols_wlr::data_control::v1::client::{
@@ -24,9 +27,12 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as control_offer, zwlr_data_control_source_v1 as control_source,
 };
 
-use crate::app::App;
+use crate::{
+    app::App,
+    desktop::{DropLocation, DroppedItems},
+    drag::{self, DropOffer, OfferData, URI_LIST},
+};
 
-const URI_LIST: &str = "text/uri-list";
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const KDE_CUT: &str = "application/x-kde-cutselection";
 const FILE_TYPES: [&str; 3] = [GNOME_FILES, URI_LIST, KDE_CUT];
@@ -131,12 +137,6 @@ enum Source {
     Core(wl_data_source::WlDataSource),
 }
 
-#[derive(Default)]
-struct OfferData {
-    mimes: Mutex<HashSet<String>>,
-    action: Mutex<Option<DndAction>>,
-}
-
 enum Offer {
     DataControl(control_offer::ZwlrDataControlOfferV1),
     Core(wl_data_offer::WlDataOffer),
@@ -153,17 +153,9 @@ impl Offer {
     }
 
     fn read(&self, mime: &str) -> io::Result<ClipboardRead> {
-        let (reader, writer) = UnixStream::pair()?;
-        reader.set_nonblocking(true)?;
-        match self {
-            Self::DataControl(offer) => offer.receive(mime.into(), writer.as_fd()),
-            Self::Core(offer) => offer.receive(mime.into(), writer.as_fd()),
-        }
-
-        Ok(ClipboardRead {
-            reader,
-            bytes: Vec::new(),
-            done: false,
+        ClipboardRead::request(|fd| match self {
+            Self::DataControl(offer) => offer.receive(mime.into(), fd),
+            Self::Core(offer) => offer.receive(mime.into(), fd),
         })
     }
 }
@@ -184,6 +176,17 @@ struct ClipboardRead {
 }
 
 impl ClipboardRead {
+    fn request(receive: impl FnOnce(BorrowedFd<'_>)) -> io::Result<Self> {
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        receive(writer.as_fd());
+        Ok(Self {
+            reader,
+            bytes: Vec::new(),
+            done: false,
+        })
+    }
+
     fn poll(&mut self) -> io::Result<bool> {
         let mut buffer = [0; 8192];
         for _ in 0..8 {
@@ -223,7 +226,7 @@ enum PendingSource {
         generation: u64,
     },
     Drop {
-        offer: Offer,
+        offer: DropOffer,
         action: DndAction,
     },
 }
@@ -232,7 +235,7 @@ enum PendingSource {
 enum PasteOrigin {
     Clipboard(u64),
     Internal,
-    Drop,
+    Drop(DropLocation),
 }
 
 pub struct Paste {
@@ -244,6 +247,7 @@ pub struct Paste {
 #[derive(Default)]
 pub struct PasteResult {
     pub moved: Vec<PathBuf>,
+    pub dropped: Option<DroppedItems>,
     pub remaining: Vec<PathBuf>,
     pub errors: Vec<String>,
     cut: bool,
@@ -261,8 +265,8 @@ pub struct Clipboard {
     offer: Option<Offer>,
     owned: Option<FileSelection>,
     pending: Option<PendingPaste>,
-    drag_offer: Option<Offer>,
-    finishing_drop: Option<Offer>,
+    drag_offer: Option<DropOffer>,
+    finishing_drop: Option<DropOffer>,
     cut_paths: HashSet<PathBuf>,
     generation: u64,
 }
@@ -318,6 +322,24 @@ impl Clipboard {
 
     pub fn accepts_drops(&self) -> bool {
         self.core_device.is_some()
+    }
+
+    pub fn start_file_drag(
+        &self,
+        paths: Vec<PathBuf>,
+        origin: &wl_surface::WlSurface,
+        icon: Option<&wl_surface::WlSurface>,
+        serial: u32,
+    ) -> Option<wl_data_source::WlDataSource> {
+        drag::start(
+            self.core_manager.as_ref()?,
+            self.core_device.as_ref()?,
+            &self.queue,
+            paths,
+            origin,
+            icon,
+            serial,
+        )
     }
 
     pub fn has_files(&self) -> bool {
@@ -460,44 +482,30 @@ impl Clipboard {
         &mut self,
         offer: Option<wl_data_offer::WlDataOffer>,
         serial: u32,
-        allowed: bool,
+        location: Option<DropLocation>,
     ) {
-        self.drag_offer = None;
-        let Some(offer) = offer.map(Offer::Core) else {
-            return;
-        };
-        let Offer::Core(proxy) = &offer else {
-            unreachable!()
-        };
-        if !allowed || !offer.has(URI_LIST) {
-            proxy.accept(serial, None);
-            return;
-        }
-        proxy.accept(serial, Some(URI_LIST.into()));
-        if proxy.version() >= 3 {
-            proxy.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
-        }
-        self.drag_offer = Some(offer);
+        self.drag_offer = offer.and_then(|offer| DropOffer::accept(offer, serial, location));
+    }
+
+    fn drag_location(&self) -> Option<DropLocation> {
+        self.drag_offer.as_ref().map(|offer| offer.location)
+    }
+
+    pub fn take_local_drop(&mut self) -> Option<(DropLocation, DndAction)> {
+        let offer = self.drag_offer.take()?;
+        let drop = (offer.location, offer.action()?);
+        self.finishing_drop = Some(offer);
+        Some(drop)
     }
 
     pub fn drop_files(&mut self, folder: Option<PathBuf>) -> io::Result<()> {
         let (Some(offer), Some(folder)) = (self.drag_offer.take(), folder) else {
             return Ok(());
         };
-        let Offer::Core(proxy) = &offer else {
-            unreachable!()
-        };
-        let action = if proxy.version() >= 3 {
-            proxy
-                .data::<OfferData>()
-                .and_then(|data| *data.action.lock().unwrap())
-        } else {
-            Some(DndAction::Copy)
-        };
-        let Some(action @ (DndAction::Copy | DndAction::Move)) = action else {
+        let Some(action) = offer.action() else {
             return Ok(());
         };
-        let files = offer.read(URI_LIST)?;
+        let files = ClipboardRead::request(|fd| offer.receive(fd))?;
         self.pending = Some(PendingPaste {
             folder,
             files,
@@ -509,6 +517,14 @@ impl Clipboard {
 
     pub fn is_receiving(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn is_dropping(&self) -> bool {
+        self.finishing_drop.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.source, PendingSource::Drop { .. }))
     }
 
     pub fn poll(&mut self) -> Option<(&'static str, Result<Paste, String>)> {
@@ -553,11 +569,12 @@ impl Clipboard {
             }
             PendingSource::Drop { offer, action } => {
                 FileSelection::from_drop(&pending.files.bytes, action).map(|selection| {
+                    let location = offer.location;
                     self.finishing_drop = Some(offer);
                     Paste {
                         selection,
                         folder: pending.folder,
-                        origin: PasteOrigin::Drop,
+                        origin: PasteOrigin::Drop(location),
                     }
                 })
             }
@@ -566,13 +583,10 @@ impl Clipboard {
     }
 
     pub fn finish_drop(&mut self, success: bool) {
-        // A move source may remove files when it receives confirmation of the drop.
         if let Some(offer) = self.finishing_drop.take()
-            && let Offer::Core(proxy) = &offer
             && success
-            && proxy.version() >= 3
         {
-            proxy.finish();
+            offer.finish();
         }
     }
 
@@ -623,10 +637,13 @@ impl Clipboard {
 }
 
 impl Paste {
-    pub fn move_into(paths: Vec<PathBuf>, folder: PathBuf) -> Self {
+    pub fn into_folder(paths: Vec<PathBuf>, folder: PathBuf, action: DndAction) -> Self {
         Self {
             folder,
-            selection: FileSelection { cut: true, paths },
+            selection: FileSelection {
+                cut: action == DndAction::Move,
+                paths,
+            },
             origin: PasteOrigin::Internal,
         }
     }
@@ -634,6 +651,13 @@ impl Paste {
     pub fn run(self) -> PasteResult {
         let mut result = PasteResult {
             moved: Vec::new(),
+            dropped: match self.origin {
+                PasteOrigin::Drop(location) => Some(DroppedItems {
+                    location,
+                    paths: Vec::new(),
+                }),
+                _ => None,
+            },
             remaining: Vec::new(),
             errors: Vec::new(),
             cut: self.selection.cut,
@@ -645,13 +669,19 @@ impl Paste {
 
         let mode = match (self.selection.cut, self.origin) {
             (false, _) => TransferMode::Copy,
-            (true, PasteOrigin::Drop) => TransferMode::DropMove,
+            (true, PasteOrigin::Drop(_)) => TransferMode::DropMove,
             (true, _) => TransferMode::Move,
         };
         for path in self.selection.paths {
             match transfer(&path, &self.folder, mode) {
-                Ok(()) if self.selection.cut => result.moved.push(path),
-                Ok(()) => {}
+                Ok(destination) => {
+                    if self.selection.cut {
+                        result.moved.push(path);
+                    }
+                    if let Some(drop) = &mut result.dropped {
+                        drop.paths.push(destination);
+                    }
+                }
                 Err(error) => {
                     result.errors.push(format!("{}: {error}", path.display()));
                     result.remaining.push(path);
@@ -674,15 +704,14 @@ fn transfer(
     source: &Path,
     folder: &Path,
     mode: TransferMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let filename = source
         .file_name()
         .ok_or_else(|| io::Error::other("Missing filename"))?;
 
-    let folder = folder.canonicalize()?;
-    let destination = folder.join(filename);
+    let resolved_folder = folder.canonicalize()?;
     let metadata = source.symlink_metadata()?;
-    if metadata.is_dir() && folder.starts_with(source.canonicalize()?) {
+    if metadata.is_dir() && resolved_folder.starts_with(source.canonicalize()?) {
         return Err(io::Error::other("A folder cannot be pasted into itself").into());
     }
 
@@ -692,22 +721,22 @@ fn transfer(
         .canonicalize()?;
 
     if mode != TransferMode::Copy {
-        if folder != original_folder {
-            move_file(source, &destination)?;
+        if resolved_folder != original_folder {
+            move_file(source, &resolved_folder.join(filename))?;
         } else if mode == TransferMode::DropMove {
             return Err(io::Error::other("The file is already in the drop destination").into());
         }
-        return Ok(());
+        return Ok(folder.join(filename));
     }
 
     // Stage the copy beside its destination before publishing it, so a failed copy leaves no partial item.
-    let staging = tempfile::tempdir_in(&folder)?;
+    let staging = tempfile::tempdir_in(&resolved_folder)?;
     let staged = staging.path().join("item");
     copy_item(source, &staged)?;
-    let mut destination = destination;
+    let mut destination_name = filename.to_os_string();
     for number in 1..1000 {
-        match move_file(&staged, &destination) {
-            Ok(()) => return Ok(()),
+        match move_file(&staged, &resolved_folder.join(&destination_name)) {
+            Ok(()) => return Ok(folder.join(destination_name)),
             Err(error)
                 if error.matches(gio::IOErrorEnum::Exists)
                     || error.matches(gio::IOErrorEnum::WouldMerge) =>
@@ -724,7 +753,7 @@ fn transfer(
                     name.push(extension);
                 }
 
-                destination = folder.join(name);
+                destination_name = name;
             }
             Err(error) => return Err(error.into()),
         }
@@ -835,17 +864,33 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                 id,
                 surface,
                 serial,
-                ..
+                x,
+                y,
             } if current => {
-                let allowed = state.accepts_file_drop(&surface);
-                state.clipboard.drag_enter(id, serial, allowed);
+                let location = state.file_drop_screen(&surface).map(|screen| DropLocation {
+                    screen,
+                    local: [x.floor() as i32, y.floor() as i32],
+                });
+                state.clipboard.drag_enter(id, serial, location);
+                state.update_file_drag_target(state.clipboard.drag_location());
             }
             wl_data_device::Event::Enter {
                 id: Some(offer), ..
             } => offer.destroy(),
-            wl_data_device::Event::Leave if current => state.clipboard.drag_offer = None,
+            wl_data_device::Event::Motion { x, y, .. } if current => {
+                if let Some(offer) = &mut state.clipboard.drag_offer {
+                    offer.location.local = [x.floor() as i32, y.floor() as i32];
+                }
+                state.update_file_drag_target(state.clipboard.drag_location());
+            }
+            wl_data_device::Event::Leave if current => {
+                state.clipboard.drag_offer = None;
+                state.update_file_drag_target(None);
+            }
             wl_data_device::Event::Drop if current => {
-                state.receive_file_drop();
+                if !state.receive_local_file_drop() {
+                    state.receive_file_drop();
+                }
             }
             _ => {}
         }
@@ -926,6 +971,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<FileSelection>> for App {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => send(selection, &mime_type, fd),
             wl_data_source::Event::Cancelled => {
+                state.finish_file_drag(source);
                 if matches!(&state.clipboard.source, Some(Source::Core(current)) if current == source)
                 {
                     state.clipboard.source = None;
@@ -933,6 +979,10 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<FileSelection>> for App {
                     state.dirty = true;
                 }
 
+                source.destroy();
+            }
+            wl_data_source::Event::DndFinished => {
+                state.finish_file_drag(source);
                 source.destroy();
             }
             _ => {}
@@ -991,7 +1041,10 @@ mod tests {
                 cut: true,
                 paths: vec![source.clone()],
             },
-            origin: PasteOrigin::Drop,
+            origin: PasteOrigin::Drop(DropLocation {
+                screen: 0,
+                local: [30, 40],
+            }),
         }
         .run();
 
@@ -1026,6 +1079,31 @@ mod tests {
         );
 
         assert!(transfer(&source, &source, TransferMode::Copy).is_err());
+    }
+
+    #[test]
+    fn drop_reports_the_actual_filename_after_a_copy_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("item.txt");
+        fs::write(&source, "contents").unwrap();
+        let result = Paste {
+            folder: directory.path().to_path_buf(),
+            selection: FileSelection {
+                cut: false,
+                paths: vec![source],
+            },
+            origin: PasteOrigin::Drop(DropLocation {
+                screen: 7,
+                local: [300, 400],
+            }),
+        }
+        .run();
+
+        assert!(result.errors.is_empty());
+        let dropped = result.dropped.unwrap();
+        assert_eq!(dropped.location.screen, 7);
+        assert_eq!(dropped.location.local, [300, 400]);
+        assert_eq!(dropped.paths, [directory.path().join("item (copy).txt")]);
     }
 
     #[test]

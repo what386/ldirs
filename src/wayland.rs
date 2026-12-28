@@ -466,7 +466,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        queue: &QueueHandle<Self>,
     ) {
         match event {
             wl_pointer::Event::Enter {
@@ -496,7 +496,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     });
                 if state.pointer_screen.is_some() {
                     state.pointer_entered(serial);
-                    state.motion([surface_x.floor() as i32, surface_y.floor() as i32]);
+                    state.motion([surface_x.floor() as i32, surface_y.floor() as i32], queue);
                 }
             }
             wl_pointer::Event::Motion {
@@ -504,7 +504,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 surface_y,
                 ..
             } => {
-                state.motion([surface_x.floor() as i32, surface_y.floor() as i32]);
+                state.motion([surface_x.floor() as i32, surface_y.floor() as i32], queue);
             }
             wl_pointer::Event::Leave { .. } => state.leave(),
             wl_pointer::Event::Button {

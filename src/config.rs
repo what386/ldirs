@@ -34,6 +34,7 @@ pub struct Config {
     pub desktop: PathBuf,
     pub positions: PathBuf,
     pub icon_size: i32,
+    pub icon_theme: Option<String>,
     pub label_size: f64,
     pub label_font: Option<String>,
     pub ui_font: String,
@@ -262,6 +263,7 @@ impl Config {
             icon_size: integer(appearance, "icon_size")
                 .unwrap_or(64)
                 .clamp(16, 256),
+            icon_theme: string(appearance, "icon_theme").map(str::to_owned),
             label_size: number(appearance, "label_font_size")
                 .unwrap_or(14.0)
                 .clamp(8.0, 48.0),
@@ -390,6 +392,7 @@ directory = "files"
 positions_file = "layout.json"
 [appearance]
 icon_size = "96"
+icon_theme = "breeze-dark"
 label_font_size = 15.5
 accent_color = [12, 34, 56, 78]
 [layout]
@@ -412,6 +415,7 @@ file_manager = "thunar --new-window"
         assert_eq!(config.grid.origin, [75, 80]);
         assert!(config.placement == Placement::Free);
         assert_eq!(config.icon_size, 64);
+        assert_eq!(config.icon_theme.as_deref(), Some("breeze-dark"));
         assert_eq!(config.label_size, 15.5);
         assert_eq!(config.selection_bg, color([12, 34, 56, 78]));
         assert_eq!(config.band_button, 0x110);
