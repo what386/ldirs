@@ -242,9 +242,16 @@ impl Config {
         };
 
         let selection_bg = rgba("accent_color").unwrap_or(color([0, 102, 204, 255]));
-        let mut hover = selection_bg;
-        hover[3] *= 220.0 / 255.0;
-        let hover_bg = rgba("hover_bg_color").unwrap_or(hover);
+        let hover_bg = rgba("hover_bg_color").unwrap_or_else(|| {
+            let [red, green, blue, alpha] = selection_bg;
+            let lighten = |channel: f64| channel + (1.0 - channel) * 0.2;
+            [
+                lighten(red),
+                lighten(green),
+                lighten(blue),
+                alpha * (220.0 / 255.0),
+            ]
+        });
 
         let show_drives = boolean("drives", "enabled").unwrap_or(true);
         let mount_opener = string("drives", "file_manager").map(str::to_owned);
@@ -300,11 +307,11 @@ impl Config {
                 0x110
             },
             band_modifier: match string(behavior, "selection_modifier") {
-                Some("none") => None,
+                Some("shift") => Some("Shift"),
                 Some("alt") => Some("Mod1"),
                 Some("ctrl") => Some("Control"),
                 Some("super") => Some("Mod4"),
-                _ => Some("Shift"),
+                _ => None,
             },
             selection_grace: Duration::from_millis(
                 integer(behavior, "rubber_band_grace_ms")
@@ -395,12 +402,14 @@ icon_size = "96"
 icon_theme = "breeze-dark"
 label_font_size = 15.5
 accent_color = [12, 34, 56, 78]
+hover_bg_color = [90, 110, 130, 140]
 [layout]
 spacing = [180, 200]
 origin = [75, 80]
 placement = "free"
 [behavior]
 selection_button = "right"
+selection_modifier = "shift"
 double_click_ms = 275
 tooltip_delay_ms = "off"
 [drives]
@@ -418,7 +427,9 @@ file_manager = "thunar --new-window"
         assert_eq!(config.icon_theme.as_deref(), Some("breeze-dark"));
         assert_eq!(config.label_size, 15.5);
         assert_eq!(config.selection_bg, color([12, 34, 56, 78]));
+        assert_eq!(config.hover_bg, color([90, 110, 130, 140]));
         assert_eq!(config.band_button, 0x110);
+        assert_eq!(config.band_modifier, Some("Shift"));
         assert_eq!(config.double_click_ms, 275);
         assert!(config.tooltip_delay.is_none());
         assert_eq!(config.desktop, dir.path().join("files"));
@@ -432,6 +443,12 @@ file_manager = "thunar --new-window"
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let defaults = Config::load(Some(path.clone()), None, None);
+        assert_eq!(
+            defaults
+                .hover_bg
+                .map(|channel| (channel * 255.0).round() as u8),
+            [51, 133, 214, 220]
+        );
         let example = include_str!("../example.toml");
         assert!(toml::from_str::<Table>(example).is_ok());
         fs::write(&path, example).unwrap();

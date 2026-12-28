@@ -21,9 +21,9 @@ label_font_size = 14
 # Colors use red, green, blue, alpha values from 0 to 255.
 label_bg_color = [0, 0, 0, 0]
 accent_color = [0, 102, 204, 255]
-# Uses accent_color with its alpha multiplied by 220/255.
-# With the default accent this is 0, 102, 204, 220.
-# hover_bg_color = [0, 102, 204, 220]
+# Defaults to accent_color blended 20% toward white, with alpha multiplied by 220/255.
+# The default accent gives approximately the following hover color.
+# hover_bg_color = [51, 133, 214, 220]
 text_color = [255, 255, 255, 255]
 tooltip_bg_color = [255, 255, 200, 255]
 
@@ -54,8 +54,8 @@ tooltip_delay_ms = 1200
 # Mouse button for rectangle selection. Use left or middle.
 selection_button = "left"
 # Modifier for rectangle selection. Use shift, alt, ctrl, super, or none.
-selection_modifier = "shift"
-# Rectangle-selection grace period in milliseconds (0–5000).
+selection_modifier = "none"
+# Grace period in milliseconds when a configured modifier is unavailable (0–5000).
 rubber_band_grace_ms = 700
 
 [wayland]

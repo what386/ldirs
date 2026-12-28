@@ -76,8 +76,10 @@ enum Gesture {
     },
     Band {
         start: Point,
-        end: Point,
+        end: Option<Point>,
         button: u32,
+        additive: bool,
+        awaiting_modifiers: bool,
         original: HashSet<u64>,
     },
 }
@@ -148,6 +150,10 @@ pub struct App {
 
 fn stamp(path: &Path) -> Option<SystemTime> {
     path.metadata().and_then(|meta| meta.modified()).ok()
+}
+
+fn exceeds_drag_threshold(start: Point, at: Point) -> bool {
+    (0..2).any(|axis| start[axis].abs_diff(at[axis]) >= 5)
 }
 
 impl App {
@@ -481,16 +487,26 @@ impl App {
 
     pub fn keyboard_modifiers_changed(&mut self) {
         let current = self.selection_modifiers();
-        if let Some(Gesture::Press {
-            modifiers,
-            awaiting_modifiers,
-            ..
-        }) = &mut self.gesture
-            && *awaiting_modifiers
-        {
-            // Some compositors send the initial modifier mask after the click grants focus.
-            *modifiers = current;
-            *awaiting_modifiers = false;
+        // Some compositors send the initial modifier mask after the click grants focus.
+        match &mut self.gesture {
+            Some(Gesture::Press {
+                modifiers,
+                awaiting_modifiers,
+                ..
+            }) if *awaiting_modifiers => {
+                *modifiers = current;
+                *awaiting_modifiers = false;
+            }
+            Some(Gesture::Band {
+                end: None,
+                additive,
+                awaiting_modifiers,
+                ..
+            }) if *awaiting_modifiers => {
+                *additive = current.control;
+                *awaiting_modifiers = false;
+            }
+            _ => {}
         }
         self.dirty = true;
     }
@@ -529,7 +545,7 @@ impl App {
     }
 
     fn start_grace(&mut self) {
-        let needs_grace = !self.keyboard_focused || self.config.band_modifier.is_none();
+        let needs_grace = !self.keyboard_focused && self.config.band_modifier.is_some();
         self.grace = (needs_grace && !self.config.selection_grace.is_zero())
             .then(|| Instant::now() + self.config.selection_grace);
         self.dirty = true;
@@ -613,7 +629,7 @@ impl App {
             start, modifiers, ..
         }) = &self.gesture
             && !modifiers.modifies_selection()
-            && sub(at, *start).iter().any(|v| v.abs_diff(0) >= 5)
+            && exceeds_drag_threshold(*start, at)
             && let Some(Gesture::Press {
                 id,
                 start,
@@ -671,12 +687,21 @@ impl App {
             Some(Gesture::Band {
                 start,
                 end,
+                additive,
                 original,
                 ..
             }) => {
-                *end = at;
-                let rect = Rect::between(*start, *end);
-                self.selected.clone_from(original);
+                if end.is_none() && !exceeds_drag_threshold(*start, at) {
+                    return;
+                }
+
+                *end = Some(at);
+                let rect = Rect::between(*start, at);
+                if *additive {
+                    self.selected.clone_from(original);
+                } else {
+                    self.selected.clear();
+                }
                 self.selected.extend(
                     self.desktop
                         .icons
@@ -1020,6 +1045,18 @@ impl App {
                 }) => {
                     self.drop_icon_group(id, start, &origins, self.position, DndAction::Move);
                 }
+                Some(Gesture::Band {
+                    end,
+                    additive: false,
+                    ..
+                }) => {
+                    if end.is_none() && button == LEFT {
+                        self.selected.clear();
+                    }
+                    if end.is_some() || button == LEFT {
+                        self.selection_anchor = None;
+                    }
+                }
                 _ => {}
             }
 
@@ -1057,19 +1094,13 @@ impl App {
             && button == self.config.band_button
             && (self.band_modifier() || (!self.keyboard_focused && self.grace.is_some()))
         {
-            let original = if modifiers.control {
-                self.selected.clone()
-            } else {
-                self.selection_anchor = None;
-                HashSet::new()
-            };
-
-            self.selected.clone_from(&original);
             self.gesture = Some(Gesture::Band {
                 start: at,
-                end: at,
+                end: None,
                 button,
-                original,
+                additive: modifiers.control,
+                awaiting_modifiers: !self.keyboard_focused && !modifiers.modifies_selection(),
+                original: self.selected.clone(),
             });
             self.last_click = None;
         } else if button == RIGHT {
@@ -1660,7 +1691,9 @@ impl App {
             || !self.selected.is_empty()
             || self.clipboard.has_files()
             || (self.desktop_stamp.is_some()
-                && (self.desktop.icons.is_empty() || self.clipboard.accepts_drops()))
+                && (self.desktop.icons.is_empty()
+                    || self.clipboard.accepts_drops()
+                    || self.config.band_modifier.is_none()))
             || self
                 .config
                 .band_modifier
@@ -1669,7 +1702,7 @@ impl App {
 
         let animate = matches!(
             self.gesture,
-            Some(Gesture::Drag { .. } | Gesture::Band { .. })
+            Some(Gesture::Drag { .. } | Gesture::Band { end: Some(_), .. })
         );
 
         let (drag_origins, drop_target) = match &self.gesture {
@@ -1762,7 +1795,12 @@ impl App {
 
             scene.extend(dragged_tiles);
 
-            if let Some(Gesture::Band { start, end, .. }) = &self.gesture {
+            if let Some(Gesture::Band {
+                start,
+                end: Some(end),
+                ..
+            }) = &self.gesture
+            {
                 let band = Rect::between(*start, *end);
                 if screen.rect.intersects(band) {
                     let at = std::array::from_fn(|i| band.at[i].max(screen.rect.at[i]));

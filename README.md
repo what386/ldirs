@@ -62,7 +62,7 @@ tooltip_delay_ms = "off"
 - **Move** items by dragging them. Drop them on a highlighted folder icon to move them inside.
 - **Drag files into another app** to copy, move, or open them as supported by that app.
 - **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead. Icons snap to the nearest free grid cells by default. In free placement, the first icon can land directly at the drop point if there is room.
-- **Select multiple items** with Ctrl-click to toggle individual icons or Shift-click to select a range in grid order. Shift-drag on empty space selects a rectangle. If your compositor keeps keyboard focus elsewhere, click an icon first.
+- **Select multiple items** by dragging a rectangle from empty desktop space. Hold Ctrl while dragging to add to the selection, use Ctrl-click to toggle individual icons, or use Shift-click to select a range in grid order. To require a modifier for rectangle selection, set `selection_modifier` under `[behavior]`.
 - **Create a folder** with **New Folder** in the desktop menu or under **More** on an item. The new folder is selected for inline rename.
 - **Move to Trash** from the right-click menu. **More → Delete Permanently…** asks for confirmation.
 - **Rename** through the right-click menu. Type the new name in place, then press Enter to save or Escape to cancel.
