@@ -513,6 +513,7 @@ impl Desktop {
                                 at: add(anchor, *offset),
                                 size,
                             };
+
                             !occupied.iter().any(|other| rect.intersects(*other))
                         })
                 })
@@ -844,6 +845,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
             Some(dir.path().join("positions.json")),
         );
+
         let mut desktop = Desktop::new(&config);
         let screens = [screen()];
         desktop.drives.push(Drive {
@@ -854,6 +856,7 @@ mod tests {
         let [icon] = desktop.icons.as_slice() else {
             panic!("expected a single drive icon");
         };
+
         assert_eq!(icon.name, "External drive");
         assert_eq!(icon.path, mount_point);
         assert!(icon.drive && icon.readonly);
@@ -864,6 +867,7 @@ mod tests {
         let [icon] = desktop.icons.as_slice() else {
             panic!("expected a single directory icon");
         };
+
         assert_eq!(icon.id, id);
         assert_eq!(icon.kind, "inode/directory");
         assert!(!icon.drive);

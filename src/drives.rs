@@ -73,9 +73,11 @@ fn mount_path(mut field: &[u8]) -> PathBuf {
             [b'\\', b'1', b'3', b'4', ..] => (b'\\', 4),
             _ => (*first, 1),
         };
+
         path.push(byte);
         field = &field[len..];
     }
+
     OsString::from_vec(path).into()
 }
 
@@ -86,11 +88,13 @@ fn mounted_drives(table: &[u8], home: &Path, runtime_media: &Path) -> Vec<Drive>
         let mut fields = line
             .split(|byte| byte.is_ascii_whitespace())
             .filter(|field| !field.is_empty());
+
         let (Some(_), Some(target), Some(fs_type), Some(options)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
+
         let target = mount_path(target);
         let visible = roots.iter().any(|root| {
             target.strip_prefix(root).is_ok_and(|relative| {
@@ -100,6 +104,7 @@ fn mounted_drives(table: &[u8], home: &Path, runtime_media: &Path) -> Vec<Drive>
                         .all(|part| !part.as_os_str().as_bytes().starts_with(b"."))
             })
         });
+
         if !visible {
             continue;
         }
@@ -144,6 +149,7 @@ nfs:/share /mnt/Share nfs ro 0 0
 sshfs /home/test/Remote fuse.sshfs rw 0 0
 "#
         .to_vec();
+
         table.extend_from_slice(b"/dev/disk /mnt/Backup-\xff ext4 rw 0 0\n");
 
         let drives = mounted_drives(
@@ -151,10 +157,12 @@ sshfs /home/test/Remote fuse.sshfs rw 0 0
             Path::new("/home/test"),
             Path::new("/run/media/test"),
         );
+
         let actual: Vec<_> = drives
             .iter()
             .map(|drive| (drive.mount_point.as_os_str().as_bytes(), drive.readonly))
             .collect();
+
         assert_eq!(
             actual,
             [

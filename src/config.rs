@@ -103,6 +103,7 @@ fn numeric_value(value: &Value) -> Option<f64> {
         Value::Float(number) => *number,
         _ => return None,
     };
+
     number.is_finite().then_some(number)
 }
 
@@ -156,6 +157,7 @@ impl Config {
             toml::from_str(&contents)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         });
+
         let settings = Settings {
             data: match data {
                 Ok(table) => table,
@@ -175,6 +177,7 @@ impl Config {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         };
+
         let integer = |section, key| i32::try_from(get(section, key)?.as_integer()?).ok();
         let number = |section, key| get(section, key).and_then(numeric_value);
         let boolean = |section, key| get(section, key).and_then(Value::as_bool);
@@ -246,6 +249,7 @@ impl Config {
         let mount_opener = string("drives", "file_manager").map(str::to_owned);
         let positions_file =
             string("desktop", "positions_file").map(|value| config_path(parent, value));
+
         let directory = string("desktop", "directory").map(|value| config_path(parent, value));
         let config = Self {
             desktop: {
