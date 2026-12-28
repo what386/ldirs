@@ -189,7 +189,7 @@ impl Config {
         let behavior = "behavior";
         let grid = Grid {
             spacing: pair(layout, "spacing")
-                .unwrap_or([140, 180])
+                .unwrap_or([140, 128])
                 .map(|value| value.clamp(1, 4096)),
             origin: pair(layout, "origin")
                 .unwrap_or([50, 50])

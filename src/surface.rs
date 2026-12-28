@@ -126,8 +126,8 @@ impl Drop for Buffer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TileKey {
     Icon(u64),
+    DragIcon(u64),
     Band,
-    DropTarget,
     Menu,
     Submenu(crate::menu::Submenu),
     Tooltip,

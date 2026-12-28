@@ -13,7 +13,11 @@ use gtk::{gio, prelude::*};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
     globals::GlobalList,
-    protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_seat},
+    protocol::{
+        wl_data_device,
+        wl_data_device_manager::{self, DndAction},
+        wl_data_offer, wl_data_source, wl_seat,
+    },
 };
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1 as control_device, zwlr_data_control_manager_v1 as control_manager,
@@ -87,25 +91,38 @@ impl FileSelection {
 
         Ok(Self { cut, paths })
     }
-}
 
-enum Manager {
-    DataControl(control_manager::ZwlrDataControlManagerV1),
-    Core(wl_data_device_manager::WlDataDeviceManager),
-}
+    fn from_drop(data: &[u8], action: DndAction) -> Result<Self, String> {
+        let text = std::str::from_utf8(data).map_err(|error| error.to_string())?;
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for uri in text.lines().map(str::trim) {
+            if uri.is_empty() || uri.starts_with('#') {
+                continue;
+            }
 
-enum Device {
-    DataControl(control_device::ZwlrDataControlDeviceV1),
-    Core(wl_data_device::WlDataDevice),
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        match self {
-            Self::DataControl(device) => device.destroy(),
-            Self::Core(device) if device.version() >= 2 => device.release(),
-            Self::Core(_) => {}
+            let (path, _) = (!uri.contains('\0'))
+                .then(|| gtk::glib::filename_from_uri(uri).ok())
+                .flatten()
+                .filter(|(path, host)| {
+                    path.is_absolute()
+                        && host
+                            .as_deref()
+                            .is_none_or(|host| host.eq_ignore_ascii_case("localhost"))
+                })
+                .ok_or_else(|| "Only local files can be dropped on the desktop".to_owned())?;
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
         }
+
+        if paths.is_empty() {
+            return Err("The drop contains no files".into());
+        }
+        Ok(Self {
+            cut: action == DndAction::Move,
+            paths,
+        })
     }
 }
 
@@ -115,7 +132,10 @@ enum Source {
 }
 
 #[derive(Default)]
-struct MimeTypes(Mutex<HashSet<String>>);
+struct OfferData {
+    mimes: Mutex<HashSet<String>>,
+    action: Mutex<Option<DndAction>>,
+}
 
 enum Offer {
     DataControl(control_offer::ZwlrDataControlOfferV1),
@@ -125,11 +145,11 @@ enum Offer {
 impl Offer {
     fn has(&self, mime: &str) -> bool {
         let types = match self {
-            Self::DataControl(offer) => offer.data::<MimeTypes>(),
-            Self::Core(offer) => offer.data::<MimeTypes>(),
+            Self::DataControl(offer) => offer.data::<OfferData>(),
+            Self::Core(offer) => offer.data::<OfferData>(),
         };
 
-        types.is_some_and(|types| types.0.lock().unwrap().contains(mime))
+        types.is_some_and(|types| types.mimes.lock().unwrap().contains(mime))
     }
 
     fn read(&self, mime: &str) -> io::Result<ClipboardRead> {
@@ -176,7 +196,7 @@ impl ClipboardRead {
                 Ok(size) => {
                     self.bytes.extend_from_slice(&buffer[..size]);
                     if self.bytes.len() > MAX_CLIPBOARD_BYTES {
-                        return Err(io::Error::other("File clipboard data is too large"));
+                        return Err(io::Error::other("File transfer data is too large"));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -192,16 +212,33 @@ impl ClipboardRead {
 struct PendingPaste {
     folder: PathBuf,
     files: ClipboardRead,
-    kde_cut: Option<ClipboardRead>,
-    mime: &'static str,
     deadline: Instant,
-    generation: u64,
+    source: PendingSource,
+}
+
+enum PendingSource {
+    Clipboard {
+        kde_cut: Option<ClipboardRead>,
+        mime: &'static str,
+        generation: u64,
+    },
+    Drop {
+        offer: Offer,
+        action: DndAction,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PasteOrigin {
+    Clipboard(u64),
+    Internal,
+    Drop,
 }
 
 pub struct Paste {
     folder: PathBuf,
     selection: FileSelection,
-    generation: Option<u64>,
+    origin: PasteOrigin,
 }
 
 #[derive(Default)]
@@ -215,55 +252,72 @@ pub struct PasteResult {
 
 pub struct Clipboard {
     queue: QueueHandle<App>,
-    manager: Option<Manager>,
+    control_manager: Option<control_manager::ZwlrDataControlManagerV1>,
+    core_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     seat: Option<wl_seat::WlSeat>,
-    device: Option<Device>,
+    control_device: Option<control_device::ZwlrDataControlDeviceV1>,
+    core_device: Option<wl_data_device::WlDataDevice>,
     source: Option<Source>,
     offer: Option<Offer>,
     owned: Option<FileSelection>,
     pending: Option<PendingPaste>,
+    drag_offer: Option<Offer>,
+    finishing_drop: Option<Offer>,
     cut_paths: HashSet<PathBuf>,
     generation: u64,
 }
 
 impl Clipboard {
     pub fn new(registry: &GlobalList, queue: &QueueHandle<App>) -> Self {
-        let manager = registry
-            .bind(queue, 1..=1, ())
-            .ok()
-            .map(Manager::DataControl)
-            .or_else(|| registry.bind(queue, 1..=3, ()).ok().map(Manager::Core));
-
         Self {
             queue: queue.clone(),
-            manager,
+            control_manager: registry.bind(queue, 1..=1, ()).ok(),
+            core_manager: registry.bind(queue, 1..=3, ()).ok(),
             seat: None,
-            device: None,
+            control_device: None,
+            core_device: None,
             source: None,
             offer: None,
             owned: None,
             pending: None,
+            drag_offer: None,
+            finishing_drop: None,
             cut_paths: HashSet::new(),
             generation: 0,
         }
     }
 
-    pub fn set_seat(&mut self, seat: Option<&wl_seat::WlSeat>) {
+    pub fn set_seat(&mut self, seat: Option<&wl_seat::WlSeat>) -> bool {
         if self.seat.as_ref() == seat {
-            return;
+            return false;
         }
 
         self.offer = None;
-        self.device = match (&self.manager, seat) {
-            (Some(Manager::DataControl(manager)), Some(seat)) => Some(Device::DataControl(
-                manager.get_data_device(seat, &self.queue, ()),
-            )),
-            (Some(Manager::Core(manager)), Some(seat)) => {
-                Some(Device::Core(manager.get_data_device(seat, &self.queue, ())))
-            }
-            _ => None,
-        };
+        self.drag_offer = None;
+        if let Some(device) = self.control_device.take() {
+            device.destroy();
+        }
+        if let Some(device) = self.core_device.take()
+            && device.version() >= 2
+        {
+            device.release();
+        }
+        self.control_device = self
+            .control_manager
+            .as_ref()
+            .zip(seat)
+            .map(|(manager, seat)| manager.get_data_device(seat, &self.queue, ()));
+        self.core_device = self
+            .core_manager
+            .as_ref()
+            .zip(seat)
+            .map(|(manager, seat)| manager.get_data_device(seat, &self.queue, ()));
         self.seat = seat.cloned();
+        true
+    }
+
+    pub fn accepts_drops(&self) -> bool {
+        self.core_device.is_some()
     }
 
     pub fn has_files(&self) -> bool {
@@ -290,8 +344,13 @@ impl Clipboard {
         }
 
         let data = Arc::new(selection.clone());
-        self.source = match (&self.manager, &self.device) {
-            (Some(Manager::DataControl(manager)), Some(Device::DataControl(device))) => {
+        self.source = match (
+            &self.control_manager,
+            &self.control_device,
+            &self.core_manager,
+            &self.core_device,
+        ) {
+            (Some(manager), Some(device), _, _) => {
                 let source = manager.create_data_source(&self.queue, data);
                 for mime in FILE_TYPES {
                     source.offer(mime.into());
@@ -300,7 +359,7 @@ impl Clipboard {
                 device.set_selection(Some(&source));
                 Some(Source::DataControl(source))
             }
-            (Some(Manager::Core(manager)), Some(Device::Core(device))) if serial != 0 => {
+            (_, _, Some(manager), Some(device)) if serial != 0 => {
                 let source = manager.create_data_source(&self.queue, data);
                 for mime in FILE_TYPES {
                     source.offer(mime.into());
@@ -330,10 +389,12 @@ impl Clipboard {
     }
 
     fn clear(&mut self, serial: u32) {
-        match &self.device {
-            Some(Device::DataControl(device)) => device.set_selection(None),
-            Some(Device::Core(device)) if serial != 0 => device.set_selection(None, serial),
-            _ => {}
+        if let Some(device) = &self.control_device {
+            device.set_selection(None);
+        } else if let Some(device) = &self.core_device
+            && serial != 0
+        {
+            device.set_selection(None, serial);
         }
 
         self.source = None;
@@ -360,7 +421,7 @@ impl Clipboard {
             return Ok(Some(Paste {
                 folder,
                 selection: selection.clone(),
-                generation: Some(self.generation),
+                origin: PasteOrigin::Clipboard(self.generation),
             }));
         }
 
@@ -385,56 +446,134 @@ impl Clipboard {
         self.pending = Some(PendingPaste {
             folder,
             files,
-            kde_cut,
-            mime,
             deadline: Instant::now() + Duration::from_secs(5),
-            generation: self.generation,
+            source: PendingSource::Clipboard {
+                kde_cut,
+                mime,
+                generation: self.generation,
+            },
         });
         Ok(None)
+    }
+
+    fn drag_enter(
+        &mut self,
+        offer: Option<wl_data_offer::WlDataOffer>,
+        serial: u32,
+        allowed: bool,
+    ) {
+        self.drag_offer = None;
+        let Some(offer) = offer.map(Offer::Core) else {
+            return;
+        };
+        let Offer::Core(proxy) = &offer else {
+            unreachable!()
+        };
+        if !allowed || !offer.has(URI_LIST) {
+            proxy.accept(serial, None);
+            return;
+        }
+        proxy.accept(serial, Some(URI_LIST.into()));
+        if proxy.version() >= 3 {
+            proxy.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+        }
+        self.drag_offer = Some(offer);
+    }
+
+    pub fn drop_files(&mut self, folder: Option<PathBuf>) -> io::Result<()> {
+        let (Some(offer), Some(folder)) = (self.drag_offer.take(), folder) else {
+            return Ok(());
+        };
+        let Offer::Core(proxy) = &offer else {
+            unreachable!()
+        };
+        let action = if proxy.version() >= 3 {
+            proxy
+                .data::<OfferData>()
+                .and_then(|data| *data.action.lock().unwrap())
+        } else {
+            Some(DndAction::Copy)
+        };
+        let Some(action @ (DndAction::Copy | DndAction::Move)) = action else {
+            return Ok(());
+        };
+        let files = offer.read(URI_LIST)?;
+        self.pending = Some(PendingPaste {
+            folder,
+            files,
+            deadline: Instant::now() + Duration::from_secs(5),
+            source: PendingSource::Drop { offer, action },
+        });
+        Ok(())
     }
 
     pub fn is_receiving(&self) -> bool {
         self.pending.is_some()
     }
 
-    pub fn poll(&mut self) -> Option<Result<Paste, String>> {
+    pub fn poll(&mut self) -> Option<(&'static str, Result<Paste, String>)> {
         let pending = self.pending.as_mut()?;
+        let title = match &pending.source {
+            PendingSource::Clipboard { .. } => "Paste",
+            PendingSource::Drop { .. } => "Drop Files",
+        };
         let ready = pending.files.poll().and_then(|files| {
-            let flag = pending
-                .kde_cut
-                .as_mut()
-                .map_or(Ok(true), ClipboardRead::poll)?;
-
+            let flag = match &mut pending.source {
+                PendingSource::Clipboard { kde_cut, .. } => {
+                    kde_cut.as_mut().map_or(Ok(true), ClipboardRead::poll)?
+                }
+                PendingSource::Drop { .. } => true,
+            };
             Ok(files && flag)
         });
 
-        match ready {
+        let error = match ready {
             Ok(false) if Instant::now() < pending.deadline => return None,
-            Ok(false) => {
-                self.pending = None;
-                return Some(Err("Reading the file clipboard timed out".into()));
-            }
-            Err(error) => {
-                self.pending = None;
-                return Some(Err(error.to_string()));
-            }
-            Ok(true) => {}
+            Ok(false) => Some("Reading the file transfer timed out".into()),
+            Err(error) => Some(error.to_string()),
+            Ok(true) => None,
+        };
+        let pending = self.pending.take().unwrap();
+        if let Some(error) = error {
+            return Some((title, Err(error)));
         }
 
-        let pending = self.pending.take().unwrap();
-        let kde_cut = pending
-            .kde_cut
-            .is_some_and(|value| value.bytes.first() == Some(&b'1'));
-
-        Some(
-            FileSelection::parse(&pending.files.bytes, pending.mime, kde_cut).map(|selection| {
-                Paste {
+        let paste = match pending.source {
+            PendingSource::Clipboard {
+                kde_cut,
+                mime,
+                generation,
+            } => {
+                let kde_cut = kde_cut.is_some_and(|value| value.bytes.first() == Some(&b'1'));
+                FileSelection::parse(&pending.files.bytes, mime, kde_cut).map(|selection| Paste {
                     selection,
                     folder: pending.folder,
-                    generation: Some(pending.generation),
-                }
-            }),
-        )
+                    origin: PasteOrigin::Clipboard(generation),
+                })
+            }
+            PendingSource::Drop { offer, action } => {
+                FileSelection::from_drop(&pending.files.bytes, action).map(|selection| {
+                    self.finishing_drop = Some(offer);
+                    Paste {
+                        selection,
+                        folder: pending.folder,
+                        origin: PasteOrigin::Drop,
+                    }
+                })
+            }
+        };
+        Some((title, paste))
+    }
+
+    pub fn finish_drop(&mut self, success: bool) {
+        // A move source may remove files when it receives confirmation of the drop.
+        if let Some(offer) = self.finishing_drop.take()
+            && let Offer::Core(proxy) = &offer
+            && success
+            && proxy.version() >= 3
+        {
+            proxy.finish();
+        }
     }
 
     pub fn finish(&mut self, result: &PasteResult, serial: u32) {
@@ -488,7 +627,7 @@ impl Paste {
         Self {
             folder,
             selection: FileSelection { cut: true, paths },
-            generation: None,
+            origin: PasteOrigin::Internal,
         }
     }
 
@@ -498,11 +637,19 @@ impl Paste {
             remaining: Vec::new(),
             errors: Vec::new(),
             cut: self.selection.cut,
-            generation: self.generation,
+            generation: match self.origin {
+                PasteOrigin::Clipboard(generation) => Some(generation),
+                _ => None,
+            },
         };
 
+        let mode = match (self.selection.cut, self.origin) {
+            (false, _) => TransferMode::Copy,
+            (true, PasteOrigin::Drop) => TransferMode::DropMove,
+            (true, _) => TransferMode::Move,
+        };
         for path in self.selection.paths {
-            match transfer(&path, &self.folder, self.selection.cut) {
+            match transfer(&path, &self.folder, mode) {
                 Ok(()) if self.selection.cut => result.moved.push(path),
                 Ok(()) => {}
                 Err(error) => {
@@ -516,7 +663,18 @@ impl Paste {
     }
 }
 
-fn transfer(source: &Path, folder: &Path, cut: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    Copy,
+    Move,
+    DropMove,
+}
+
+fn transfer(
+    source: &Path,
+    folder: &Path,
+    mode: TransferMode,
+) -> Result<(), Box<dyn std::error::Error>> {
     let filename = source
         .file_name()
         .ok_or_else(|| io::Error::other("Missing filename"))?;
@@ -533,11 +691,12 @@ fn transfer(source: &Path, folder: &Path, cut: bool) -> Result<(), Box<dyn std::
         .ok_or_else(|| io::Error::other("Missing source folder"))?
         .canonicalize()?;
 
-    if cut {
+    if mode != TransferMode::Copy {
         if folder != original_folder {
             move_file(source, &destination)?;
+        } else if mode == TransferMode::DropMove {
+            return Err(io::Error::other("The file is already in the drop destination").into());
         }
-
         return Ok(());
     }
 
@@ -618,12 +777,12 @@ delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
 impl Dispatch<control_device::ZwlrDataControlDeviceV1, ()> for App {
     event_created_child!(App, control_device::ZwlrDataControlDeviceV1, [
-        control_device::EVT_DATA_OFFER_OPCODE => (control_offer::ZwlrDataControlOfferV1, MimeTypes::default())
+        control_device::EVT_DATA_OFFER_OPCODE => (control_offer::ZwlrDataControlOfferV1, OfferData::default())
     ]);
 
     fn event(
         state: &mut Self,
-        _: &control_device::ZwlrDataControlDeviceV1,
+        device: &control_device::ZwlrDataControlDeviceV1,
         event: control_device::Event,
         _: &(),
         _: &Connection,
@@ -631,12 +790,19 @@ impl Dispatch<control_device::ZwlrDataControlDeviceV1, ()> for App {
     ) {
         match event {
             control_device::Event::Selection { id } => {
-                state.clipboard.selection(id.map(Offer::DataControl));
-                state.dirty = true;
+                let offer = id.map(Offer::DataControl);
+                if state.clipboard.control_device.as_ref() == Some(device) {
+                    state.clipboard.selection(offer);
+                    state.dirty = true;
+                }
             }
-            control_device::Event::Finished => {
-                state.clipboard.device = None;
+            control_device::Event::Finished
+                if state.clipboard.control_device.as_ref() == Some(device) =>
+            {
+                device.destroy();
+                state.clipboard.control_device = None;
                 state.clipboard.offer = None;
+                state.dirty = true;
             }
             _ => {}
         }
@@ -645,54 +811,79 @@ impl Dispatch<control_device::ZwlrDataControlDeviceV1, ()> for App {
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     event_created_child!(App, wl_data_device::WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, MimeTypes::default())
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, OfferData::default())
     ]);
 
     fn event(
         state: &mut Self,
-        _: &wl_data_device::WlDataDevice,
+        device: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let current = state.clipboard.core_device.as_ref() == Some(device);
         match event {
             wl_data_device::Event::Selection { id } => {
-                state.clipboard.selection(id.map(Offer::Core));
-                state.dirty = true;
+                let offer = id.map(Offer::Core);
+                if current && state.clipboard.control_device.is_none() {
+                    state.clipboard.selection(offer);
+                    state.dirty = true;
+                }
             }
-            wl_data_device::Event::Enter { id: Some(id), .. } => id.destroy(),
+            wl_data_device::Event::Enter {
+                id,
+                surface,
+                serial,
+                ..
+            } if current => {
+                let allowed = state.accepts_file_drop(&surface);
+                state.clipboard.drag_enter(id, serial, allowed);
+            }
+            wl_data_device::Event::Enter {
+                id: Some(offer), ..
+            } => offer.destroy(),
+            wl_data_device::Event::Leave if current => state.clipboard.drag_offer = None,
+            wl_data_device::Event::Drop if current => {
+                state.receive_file_drop();
+            }
             _ => {}
         }
     }
 }
 
-impl Dispatch<control_offer::ZwlrDataControlOfferV1, MimeTypes> for App {
+impl Dispatch<control_offer::ZwlrDataControlOfferV1, OfferData> for App {
     fn event(
         _: &mut Self,
         _: &control_offer::ZwlrDataControlOfferV1,
         event: control_offer::Event,
-        types: &MimeTypes,
+        types: &OfferData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let control_offer::Event::Offer { mime_type } = event {
-            types.0.lock().unwrap().insert(mime_type);
+            types.mimes.lock().unwrap().insert(mime_type);
         }
     }
 }
 
-impl Dispatch<wl_data_offer::WlDataOffer, MimeTypes> for App {
+impl Dispatch<wl_data_offer::WlDataOffer, OfferData> for App {
     fn event(
         _: &mut Self,
         _: &wl_data_offer::WlDataOffer,
         event: wl_data_offer::Event,
-        types: &MimeTypes,
+        types: &OfferData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            types.0.lock().unwrap().insert(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                types.mimes.lock().unwrap().insert(mime_type);
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                *types.action.lock().unwrap() = dnd_action.into_result().ok();
+            }
+            _ => {}
         }
     }
 }
@@ -772,13 +963,52 @@ mod tests {
     }
 
     #[test]
+    fn drop_requires_local_file_uris_and_uses_the_negotiated_action() {
+        let uris = b"# Files\r\nfile:///tmp/Example%20file.txt\r\nfile://localhost/tmp/Example%20file.txt\r\n";
+        let moved = FileSelection::from_drop(uris, DndAction::Move).unwrap();
+        assert!(moved.cut);
+        assert_eq!(moved.paths, [PathBuf::from("/tmp/Example file.txt")]);
+        let copied = FileSelection::from_drop(uris, DndAction::Copy).unwrap();
+        assert!(!copied.cut);
+
+        for invalid in [
+            b"file:///tmp/ok\r\nsmb://server/share/file\r\n".as_slice(),
+            b"file://server/share/file\r\n",
+            b"file:///tmp/unfinished\0name\r\n",
+        ] {
+            assert!(FileSelection::from_drop(invalid, DndAction::Move).is_err());
+        }
+    }
+
+    #[test]
+    fn dropping_a_move_into_the_source_directory_does_not_confirm_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("item.txt");
+        fs::write(&source, "contents").unwrap();
+        let result = Paste {
+            folder: directory.path().to_path_buf(),
+            selection: FileSelection {
+                cut: true,
+                paths: vec![source.clone()],
+            },
+            origin: PasteOrigin::Drop,
+        }
+        .run();
+
+        assert!(result.moved.is_empty());
+        assert_eq!(result.remaining, std::slice::from_ref(&source));
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(fs::read_to_string(source).unwrap(), "contents");
+    }
+
+    #[test]
     fn copying_a_folder_beside_itself_keeps_both_and_preserves_links() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("Folder");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("contents"), "example").unwrap();
         symlink("contents", source.join("link")).unwrap();
-        transfer(&source, root.path(), false).unwrap();
+        transfer(&source, root.path(), TransferMode::Copy).unwrap();
         assert_eq!(
             fs::read_to_string(source.join("contents")).unwrap(),
             "example"
@@ -795,7 +1025,7 @@ mod tests {
             Path::new("contents")
         );
 
-        assert!(transfer(&source, &source, false).is_err());
+        assert!(transfer(&source, &source, TransferMode::Copy).is_err());
     }
 
     #[test]
@@ -807,7 +1037,7 @@ mod tests {
         let target = folder.join("file.txt");
         fs::write(&source, "source").unwrap();
         fs::write(&target, "target").unwrap();
-        assert!(transfer(&source, &folder, true).is_err());
+        assert!(transfer(&source, &folder, TransferMode::Move).is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "source");
         assert_eq!(fs::read_to_string(&target).unwrap(), "target");
     }

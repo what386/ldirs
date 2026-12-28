@@ -59,14 +59,9 @@ pub fn run(args: Args) -> Result<(), Failure> {
     app.cursor_manager = registry.bind(&queue, 1..=1, ()).ok();
     if app.cursor_manager.is_none()
         && let Some(globals) = &app.globals
-        && let Ok(mut theme) =
-            wayland_cursor::CursorTheme::load(&connection, globals.shm.clone(), 24)
-        && let Some(cursor) = theme.get_cursor("left_ptr")
+        && let Ok(theme) = wayland_cursor::CursorTheme::load(&connection, globals.shm.clone(), 24)
     {
-        app.cursor_fallback = Some((
-            globals.compositor.create_surface(&queue, ()),
-            cursor[0].clone(),
-        ));
+        app.cursor_fallback = Some((globals.compositor.create_surface(&queue, ()), theme));
     }
 
     for global in registry.contents().clone_list() {
@@ -467,7 +462,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
     fn event(
         state: &mut Self,
-        pointer: &wl_pointer::WlPointer,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -500,17 +495,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         })
                     });
                 if state.pointer_screen.is_some() {
-                    if let Some(cursor) = &state.cursor {
-                        cursor.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
-                    } else if let Some((surface, image)) = &state.cursor_fallback {
-                        let (x, y) = image.hotspot();
-                        pointer.set_cursor(serial, Some(surface), x as i32, y as i32);
-                        surface.attach(Some(image), 0, 0);
-                        let (width, height) = image.dimensions();
-                        surface.damage_buffer(0, 0, width as i32, height as i32);
-                        surface.commit();
-                    }
-
+                    state.pointer_entered(serial);
                     state.motion([surface_x.floor() as i32, surface_y.floor() as i32]);
                 }
             }

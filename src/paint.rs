@@ -16,9 +16,15 @@ pub fn fill(cr: &Context, at: Point, size: Point, rgba: Color) -> Result<(), cai
     cr.fill()
 }
 
-pub fn drop_target(cr: &Context, size: Point, accent: Color) -> Result<(), cairo::Error> {
-    let [width, height] = size;
-    cr.rectangle(1.0, 1.0, f64::from(width - 2), f64::from(height - 2));
+pub fn drop_target(cr: &Context, rect: Rect, accent: Color) -> Result<(), cairo::Error> {
+    let [x, y] = rect.at;
+    let [width, height] = rect.size;
+    cr.rectangle(
+        f64::from(x + 1),
+        f64::from(y + 1),
+        f64::from(width - 2),
+        f64::from(height - 2),
+    );
     cr.set_source_rgb(accent[0], accent[1], accent[2]);
     cr.set_line_width(2.0);
     cr.stroke()
@@ -646,6 +652,33 @@ mod tests {
         );
 
         assert!(label.highlight.size[0] < config.tile_size()[0]);
+    }
+
+    #[test]
+    fn drop_target_outline_respects_the_icon_local_offset() {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 24, 24).unwrap();
+        let context = Context::new(&surface).unwrap();
+        drop_target(
+            &context,
+            Rect {
+                at: [5, 3],
+                size: [12, 12],
+            },
+            [0.0, 0.4, 0.8, 1.0],
+        )
+        .unwrap();
+        drop(context);
+
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let alpha = |x: usize, y: usize| {
+            let offset = y * stride + x * 4;
+            u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()) >> 24
+        };
+        assert_eq!(alpha(10, 3), 255);
+        assert_eq!(alpha(5, 8), 255);
+        assert_eq!(alpha(10, 8), 0);
+        assert_eq!(alpha(0, 3), 0);
     }
 
     #[test]

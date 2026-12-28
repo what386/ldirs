@@ -14,7 +14,10 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface},
 };
 use wayland_protocols::{
-    wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
+    wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{self, Shape},
+        wp_cursor_shape_manager_v1,
+    },
     xdg::xdg_output::zv1::client::zxdg_output_manager_v1,
 };
 use xkbcommon::xkb;
@@ -35,6 +38,8 @@ use crate::{
 pub const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
+const ICON_CUT_STATE: usize = 6;
+const ICON_DROP_TARGET_STATE: usize = 12;
 
 enum Gesture {
     Press {
@@ -66,7 +71,9 @@ pub struct App {
     pub seat: Option<(u32, wl_seat::WlSeat)>,
     pub pointer: Option<wl_pointer::WlPointer>,
     pub cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    pub cursor_fallback: Option<(wl_surface::WlSurface, wayland_cursor::CursorImageBuffer)>,
+    pub cursor_fallback: Option<(wl_surface::WlSurface, wayland_cursor::CursorTheme)>,
+    pointer_enter_serial: Option<u32>,
+    cursor_shape: Option<Shape>,
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub keymap: Option<xkb::State>,
     pub clipboard: Clipboard,
@@ -127,6 +134,8 @@ impl App {
             pointer: None,
             cursor: None,
             cursor_fallback: None,
+            pointer_enter_serial: None,
+            cursor_shape: None,
             keyboard: None,
             keymap: None,
             clipboard,
@@ -210,7 +219,8 @@ impl App {
 
     pub fn tick(&mut self, queue: &QueueHandle<Self>) -> Result<(), Failure> {
         self.sync_outputs(queue)?;
-        self.clipboard
+        self.dirty |= self
+            .clipboard
             .set_seat(self.seat.as_ref().map(|(_, seat)| seat));
         self.poll_file_operations();
         let now = Instant::now();
@@ -286,6 +296,7 @@ impl App {
             self.dirty |= self.tooltip;
         }
 
+        self.update_cursor();
         if self.dirty {
             self.render(queue)?;
             self.render_rename(queue)?;
@@ -555,7 +566,54 @@ impl App {
             .map(|icon| icon.id)
     }
 
+    pub fn pointer_entered(&mut self, serial: u32) {
+        self.pointer_enter_serial = Some(serial);
+        self.cursor_shape = None;
+    }
+
+    fn update_cursor(&mut self) {
+        let Some(serial) = self.pointer_enter_serial else {
+            return;
+        };
+        let shape = match &self.gesture {
+            Some(Gesture::Drag {
+                folder: Some(_), ..
+            }) => Shape::Move,
+            Some(Gesture::Drag { .. }) => Shape::Grabbing,
+            _ => Shape::Default,
+        };
+        if self.cursor_shape == Some(shape) {
+            return;
+        }
+
+        if let Some(cursor) = &self.cursor {
+            cursor.set_shape(serial, shape);
+        } else if let (Some(pointer), Some((surface, theme))) =
+            (&self.pointer, &mut self.cursor_fallback)
+        {
+            let names: &[&str] = match shape {
+                Shape::Move => &["dnd-move", "move", "grabbing", "left_ptr"],
+                Shape::Grabbing => &["grabbing", "closedhand", "left_ptr"],
+                _ => &["left_ptr", "default"],
+            };
+            for name in names {
+                if let Some(cursor) = theme.get_cursor(name) {
+                    let image = &cursor[0];
+                    let (x, y) = image.hotspot();
+                    let (width, height) = image.dimensions();
+                    pointer.set_cursor(serial, Some(surface), x as i32, y as i32);
+                    surface.attach(Some(image), 0, 0);
+                    surface.damage_buffer(0, 0, width as i32, height as i32);
+                    surface.commit();
+                    break;
+                }
+            }
+        }
+        self.cursor_shape = Some(shape);
+    }
+
     pub fn leave(&mut self) {
+        self.pointer_enter_serial = None;
         self.pointer_screen = None;
         self.position = None;
         if let Some(Gesture::Drag { folder, .. }) = &mut self.gesture
@@ -827,6 +885,29 @@ impl App {
         self.transfer.is_some() || self.clipboard.is_receiving()
     }
 
+    fn can_receive_file_drop(&self) -> bool {
+        self.desktop_stamp.is_some() && self.rename.is_none() && !self.file_operation_busy()
+    }
+
+    pub fn accepts_file_drop(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.can_receive_file_drop()
+            && self.outputs.values().any(|output| {
+                output
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layer.surface == *surface)
+            })
+    }
+
+    pub fn receive_file_drop(&mut self) {
+        let folder = self
+            .can_receive_file_drop()
+            .then(|| self.config.desktop.clone());
+        if let Err(error) = self.clipboard.drop_files(folder) {
+            message(tr("Drop Files"), &error.to_string());
+        }
+    }
+
     fn paste(&mut self, folder: PathBuf) {
         if self.file_operation_busy() {
             return;
@@ -853,8 +934,8 @@ impl App {
 
     fn poll_file_operations(&mut self) {
         match self.clipboard.poll() {
-            Some(Ok(paste)) => self.start_file_operation(tr("Paste"), || paste.run()),
-            Some(Err(error)) => message(tr("Paste"), &error),
+            Some((title, Ok(paste))) => self.start_file_operation(tr(title), || paste.run()),
+            Some((title, Err(error))) => message(tr(title), &error),
             None => {}
         }
 
@@ -871,13 +952,17 @@ impl App {
                     }
 
                     self.clipboard.finish(&result, self.input_serial);
+                    self.clipboard.finish_drop(result.errors.is_empty());
                     self.reload_files = true;
                     self.dirty = true;
                     if !result.errors.is_empty() {
                         message(title, &result.errors.join("\n"));
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.transfer = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.transfer = None;
+                    self.clipboard.finish_drop(false);
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -1280,8 +1365,10 @@ impl App {
         let capture = self.gesture.is_some()
             || self.menu.is_some()
             || self.rename.is_some()
+            || !self.selected.is_empty()
             || self.clipboard.has_files()
-            || (self.desktop.icons.is_empty() && self.desktop_stamp.is_some())
+            || (self.desktop_stamp.is_some()
+                && (self.desktop.icons.is_empty() || self.clipboard.accepts_drops()))
             || self
                 .config
                 .band_modifier
@@ -1293,11 +1380,11 @@ impl App {
             Some(Gesture::Drag { .. } | Gesture::Band { .. })
         );
 
-        let drop_target = match &self.gesture {
+        let (drag_origins, drop_target) = match &self.gesture {
             Some(Gesture::Drag {
-                folder: Some(id), ..
-            }) => Some(*id),
-            _ => None,
+                origins, folder, ..
+            }) => (Some(origins), *folder),
+            _ => (None, None),
         };
 
         let panels = self.menu.as_ref().map(|menu| (menu.screen, menu.panels()));
@@ -1322,7 +1409,7 @@ impl App {
 
             let mut scene = Vec::new();
             let mut input = Vec::new();
-            let mut target_tile = None;
+            let mut dragged_tiles = Vec::new();
             if capture {
                 input.push(Rect {
                     at: [0; 2],
@@ -1338,6 +1425,7 @@ impl App {
                 }
 
                 let is_target = drop_target == Some(icon.id);
+                let is_dragged = drag_origins.is_some_and(|origins| origins.contains_key(&icon.id));
                 let state = if is_target || self.selected.contains(&icon.id) {
                     2
                 } else {
@@ -1351,18 +1439,24 @@ impl App {
 
                 let tile = (
                     SceneTile {
-                        key: TileKey::Icon(icon.id),
+                        // New drag surfaces start above the existing desktop surfaces.
+                        key: if is_dragged {
+                            TileKey::DragIcon(icon.id)
+                        } else {
+                            TileKey::Icon(icon.id)
+                        },
                         rect,
                         revision: icon.revision,
                         state: state
                             + 3 * usize::from(editing)
-                            + 6 * usize::from(self.clipboard.is_cut(&icon.path)),
+                            + ICON_CUT_STATE * usize::from(self.clipboard.is_cut(&icon.path))
+                            + ICON_DROP_TARGET_STATE * usize::from(is_target),
                     },
                     Some(index),
                 );
 
-                if is_target {
-                    target_tile = Some((tile, self.icon_labels[&icon.id].hit(icon.at)));
+                if is_dragged {
+                    dragged_tiles.push(tile);
                 } else {
                     scene.push(tile);
                 }
@@ -1374,18 +1468,7 @@ impl App {
                 }
             }
 
-            if let Some((tile, highlight)) = target_tile {
-                scene.push(tile);
-                scene.push((
-                    SceneTile {
-                        key: TileKey::DropTarget,
-                        rect: highlight,
-                        revision: 0,
-                        state: 0,
-                    },
-                    None,
-                ));
-            }
+            scene.extend(dragged_tiles);
 
             if let Some(Gesture::Band { start, end, .. }) = &self.gesture {
                 let band = Rect::between(*start, *end);
@@ -1481,10 +1564,10 @@ impl App {
                 item.revision = item
                     .revision
                     .wrapping_add(self.artwork_revision.rotate_left(32));
+                let cut = item.state % ICON_DROP_TARGET_STATE >= ICON_CUT_STATE;
                 let mut images = None;
                 let icon = if let Some(index) = icon_index {
                     let icon = &self.desktop.icons[index];
-                    let cut = item.state >= 6;
                     images = Some(tile.images(item.revision, scale, cut, |integer| {
                         let icon_image = paint::load_icon(icon, self.config.icon_size, integer);
                         let emblem = paint::load_emblem(icon, &self.config, integer);
@@ -1509,23 +1592,30 @@ impl App {
 
                 let (updated, waiting) =
                     tile.update(item, screen, scale, globals, queue, |cr| match item.key {
-                        TileKey::Icon(_) => {
+                        TileKey::Icon(_) | TileKey::DragIcon(_) => {
                             let (image, emblem) = images.as_ref().unwrap();
+                            let icon = icon.unwrap();
+                            let label = &self.icon_labels[&icon.id];
                             paint::icon(
                                 cr,
-                                icon.unwrap(),
-                                &self.icon_labels[&icon.unwrap().id],
+                                icon,
+                                label,
                                 &self.config,
                                 paint::IconAppearance {
                                     state: item.state % 3,
-                                    cut: item.state >= 6,
+                                    cut,
                                     editor: editor.map(|rename| &rename.entry),
                                 },
                                 (image, emblem),
-                            )
-                        }
-                        TileKey::DropTarget => {
-                            paint::drop_target(cr, item.rect.size, self.config.selection_bg)
+                            )?;
+                            if drop_target == Some(icon.id) {
+                                paint::drop_target(
+                                    cr,
+                                    label.hit([0; 2]),
+                                    self.config.selection_bg,
+                                )?;
+                            }
+                            Ok(())
                         }
                         TileKey::Band => paint::fill(cr, [0; 2], [1; 2], [0.15, 0.48, 0.90, 0.30]),
                         TileKey::Menu | TileKey::Submenu(_) => {

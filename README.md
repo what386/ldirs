@@ -45,7 +45,7 @@ Here is an example with larger filenames and tooltips turned off.
 label_font_size = 16
 
 [layout]
-spacing = [140, 180]
+spacing = [140, 128]
 
 [behavior]
 tooltip_delay_ms = "off"
@@ -53,11 +53,13 @@ tooltip_delay_ms = "off"
 
 - Add `directory = "~/Projects"` under `[desktop]` to always show a different folder.
 - Add `placement = "free"` under `[layout]` to place icons anywhere on the desktop.
+- Change `spacing = [horizontal, vertical]` under `[layout]` to adjust the grid in logical pixels. To apply the new spacing to icons already on the desktop, right-click the desktop and choose **Sort → Clean up Grid**.
 
 ## Use the desktop
 
 - **Open** an item by double-clicking it. To choose an app for a file, use **Open With…** from its right-click menu.
 - **Move** items by dragging them. Drop them on a highlighted folder icon to move them inside.
+- **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead.
 - **Select multiple items** by holding Shift and dragging a rectangle. If your compositor keeps keyboard focus elsewhere, click an icon first and then drag on empty space.
 - **Create a folder** with **New Folder** in the desktop menu or under **More** on an item. The new folder is selected for inline rename.
 - **Move to Trash** from the right-click menu. **More → Delete Permanently…** asks for confirmation.
