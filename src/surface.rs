@@ -114,8 +114,19 @@ impl Buffer {
     }
 
     pub fn attach(&self, surface: &wl_surface::WlSurface) {
+        self.attach_at(surface, [0; 2]);
+    }
+
+    pub fn attach_at(&self, surface: &wl_surface::WlSurface, [x, y]: Point) {
         self.busy.store(true, Ordering::Relaxed);
-        surface.attach(Some(&self.proxy), 0, 0);
+        if surface.version() >= 5 {
+            surface.attach(Some(&self.proxy), 0, 0);
+            if [x, y] != [0; 2] {
+                surface.offset(x, y);
+            }
+        } else {
+            surface.attach(Some(&self.proxy), x, y);
+        }
         surface.damage_buffer(0, 0, self.size[0], self.size[1]);
     }
 }

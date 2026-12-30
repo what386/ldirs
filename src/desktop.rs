@@ -463,6 +463,23 @@ impl Desktop {
         self.icons.iter().find(|icon| icon.id == id)
     }
 
+    pub fn neighbor(&self, from: &Icon, axis: usize, direction: i64) -> Option<u64> {
+        self.icons
+            .iter()
+            .filter_map(|icon| {
+                let along = (i64::from(icon.at[axis]) - i64::from(from.at[axis])) * direction;
+                if along <= 0 {
+                    return None;
+                }
+
+                let across = i64::from(icon.at[1 - axis].abs_diff(from.at[1 - axis]));
+                // Prefer the intended row or column on staggered layouts.
+                Some((along + 2 * across, across, icon.id))
+            })
+            .min()
+            .map(|(_, _, id)| id)
+    }
+
     pub fn selection_range(
         &self,
         anchor: u64,
@@ -938,6 +955,11 @@ mod tests {
         }
 
         let ids: Vec<_> = desktop.icons.iter().map(|icon| icon.id).collect();
+        assert_eq!(desktop.neighbor(&desktop.icons[0], 0, 1), Some(ids[1]));
+        assert_eq!(desktop.neighbor(&desktop.icons[0], 1, 1), Some(ids[2]));
+        assert_eq!(desktop.neighbor(&desktop.icons[3], 0, -1), Some(ids[2]));
+        assert_eq!(desktop.neighbor(&desktop.icons[3], 1, -1), Some(ids[1]));
+        assert_eq!(desktop.neighbor(&desktop.icons[0], 1, -1), None);
 
         assert_eq!(
             desktop.selection_range(ids[1], ids[0], &config, &screens),

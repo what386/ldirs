@@ -88,11 +88,12 @@ enum Gesture {
 
 struct FileDrag {
     source: wl_data_source::WlDataSource,
-    _preview: Option<DragPreview>,
+    preview: Option<DragPreview>,
     id: u64,
     start: Point,
     origins: HashMap<u64, Point>,
     folder: Option<u64>,
+    desktop_point: Option<Point>,
 }
 
 pub struct App {
@@ -685,11 +686,12 @@ impl App {
             {
                 self.file_drag = Some(FileDrag {
                     source,
-                    _preview: preview,
+                    preview,
                     id,
                     start,
                     origins,
                     folder: None,
+                    desktop_point: None,
                 });
                 self.dirty = true;
                 return;
@@ -820,7 +822,7 @@ impl App {
         if let Some(preview) = &preview {
             // Wayland anchors the preview at the pointer. Keep the original grab point
             // within the icon tile, including when the drag starts on the filename.
-            preview.show(sub(anchor.at, start));
+            preview.start(sub(anchor.at, start));
         }
 
         Some((source, preview))
@@ -849,12 +851,18 @@ impl App {
             return;
         };
 
-        let folder = location
-            .and_then(|location| self.drop_point(location))
-            .and_then(|at| self.folder_at(at, &drag.origins));
+        let point = location.and_then(|location| self.drop_point(location));
+        let folder = point.and_then(|at| self.folder_at(at, &drag.origins));
 
-        if drag.folder != folder {
-            self.file_drag.as_mut().unwrap().folder = folder;
+        if drag.folder != folder || drag.desktop_point != point {
+            let drag = self.file_drag.as_mut().unwrap();
+            if drag.desktop_point.is_some() != point.is_some()
+                && let Some(preview) = &drag.preview
+            {
+                preview.show(point.is_none());
+            }
+            drag.desktop_point = point;
+            drag.folder = folder;
             self.dirty = true;
         }
     }
@@ -1895,7 +1903,17 @@ impl App {
         let animate = matches!(
             self.gesture,
             Some(Gesture::Drag { .. } | Gesture::Band { end: Some(_), .. })
-        );
+        ) || self
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.desktop_point.is_some());
+
+        // Desktop positioning stays in our scene while the compositor handles the
+        // drag protocol. Draw from the original positions until the drop is accepted.
+        let desktop_drag = self.file_drag.as_ref().and_then(|drag| {
+            drag.desktop_point
+                .map(|point| (&drag.origins, sub(point, drag.start)))
+        });
 
         let (drag_origins, drop_target) = match &self.gesture {
             Some(Gesture::Drag {
@@ -1935,14 +1953,20 @@ impl App {
             }
 
             for (index, icon) in self.desktop.icons.iter().enumerate() {
-                let rect = icon.rect(&self.config);
+                let mut rect = icon.rect(&self.config);
+                let dragged_position = desktop_drag
+                    .and_then(|(origins, delta)| origins.get(&icon.id).map(|&at| add(at, delta)));
+                if let Some(at) = dragged_position {
+                    rect.at = at;
+                }
                 let center = add(rect.at, rect.size.map(|v| v / 2));
                 if screen_for(center, &self.screens).map(|owner| owner.id) != Some(screen.id) {
                     continue;
                 }
 
                 let is_target = drop_target == Some(icon.id);
-                let is_dragged = drag_origins.is_some_and(|origins| origins.contains_key(&icon.id));
+                let is_dragged = dragged_position.is_some()
+                    || drag_origins.is_some_and(|origins| origins.contains_key(&icon.id));
                 let state = if is_target || self.selected.contains(&icon.id) {
                     2
                 } else {

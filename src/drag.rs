@@ -113,6 +113,7 @@ pub fn start(
 
 pub struct DragPreview {
     pub surface: wl_surface::WlSurface,
+    transparent: Buffer,
     buffer: Buffer,
 }
 
@@ -126,13 +127,28 @@ impl DragPreview {
     ) -> Result<Self, Failure> {
         let buffer = Buffer::new(&globals.shm, queue, size.map(|dimension| dimension * scale))?;
         buffer.render(size, draw)?;
+        let transparent = Buffer::new(&globals.shm, queue, [scale; 2])?;
         let surface = globals.compositor.create_surface(queue, ());
         surface.set_buffer_scale(scale);
-        Ok(Self { surface, buffer })
+        Ok(Self {
+            surface,
+            transparent,
+            buffer,
+        })
     }
 
-    pub fn show(&self) {
-        self.buffer.attach(&self.surface);
+    pub fn start(&self, offset: Point) {
+        self.buffer.attach_at(&self.surface, offset);
+        self.surface.commit();
+    }
+
+    pub fn show(&self, visible: bool) {
+        let buffer = if visible {
+            &self.buffer
+        } else {
+            &self.transparent
+        };
+        buffer.attach(&self.surface);
         self.surface.commit();
     }
 }
