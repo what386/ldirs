@@ -63,15 +63,19 @@ tooltip_delay_ms = "off"
 - **Drag files into another app** to copy, move, or open them as supported by that app.
 - **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead. Icons snap to the nearest free grid cells by default. In free placement, the first icon can land directly at the drop point if there is room.
 - **Select multiple items** by dragging a rectangle from empty desktop space. Hold Ctrl while dragging to add to the selection, use Ctrl-click to toggle individual icons, or use Shift-click to select a range in grid order. To require a modifier for rectangle selection, set `selection_modifier` under `[behavior]`.
-- **Create a folder** with **New Folder** in the desktop menu or under **More** on an item. The new folder is selected for inline rename.
+- **Navigate with the keyboard** after clicking the desktop to focus it. Use the arrow keys to select an icon, Shift+Arrow to extend the selection, Ctrl+Arrow to move focus alone, and Ctrl+Space to toggle the focused icon. Press Ctrl+A to select all and Enter to open the focused icon or the single selected icon.
+- **Create an empty file or folder** with **New File** or **New Folder** in the desktop background menu. The new item is selected for inline rename. **New Folder** is also available under **More** on an item.
 - **Move to Trash** from the right-click menu. **More → Delete Permanently…** asks for confirmation.
 - **Rename** through the right-click menu. Type the new name in place, then press Enter to save or Escape to cancel.
 - **Cut or copy** from the right-click menu. Right-click empty space for **Paste** or **Cancel**, or right-click a folder for **Paste Into**.
+- **Track file transfers** in the progress dialog that appears for longer operations. Cancel to stop the remaining work. If a name is taken, choose **Keep Both**, **Skip**, or **Replace** where supported.
 - **Show hidden files** from **More → Show Hidden Files** in the right-click menu.
 
 ## Mounted drives
 
 `ldirs` shows mounted filesystems under `/media`, `/mnt`, `/run/media/$USER`, and visible paths beneath your home directory. Icons update when filesystems are mounted or unmounted. Double-click a drive icon to open its mount point in your default file manager.
+
+Right-click a drive for **Unmount** or **Eject** when the system's GIO volume backend supports the action.
 
 To hide drive icons, add this setting to `config.toml`.
 
