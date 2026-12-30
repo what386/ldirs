@@ -336,6 +336,7 @@ pub struct LayerSurface {
     viewport: wp_viewport::WpViewport,
     fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     _transparent: Buffer,
+    keyboard_mode: KeyboardInteractivity,
     pub tiles: std::collections::HashMap<TileKey, Tile>,
     pub stack: Vec<TileKey>,
     pub input: Vec<Rect>,
@@ -402,13 +403,14 @@ impl LayerSurface {
         role.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         role.set_size(0, 0);
         role.set_exclusive_zone(-1);
-        match kind {
-            LayerRole::Rename => role.set_keyboard_interactivity(KeyboardInteractivity::Exclusive),
+        let keyboard_mode = match kind {
+            LayerRole::Rename => KeyboardInteractivity::Exclusive,
             LayerRole::Desktop(_) => {
-                role.set_keyboard_interactivity(desktop_keyboard_mode(layer, role.version()));
                 globals.set_input(&surface, queue, &[]);
+                desktop_keyboard_mode(layer, role.version())
             }
-        }
+        };
+        role.set_keyboard_interactivity(keyboard_mode);
 
         surface.commit();
         Ok(Self {
@@ -417,6 +419,7 @@ impl LayerSurface {
             viewport,
             fractional,
             _transparent: transparent,
+            keyboard_mode,
             tiles: Default::default(),
             stack: Vec::new(),
             input: Vec::new(),
@@ -427,9 +430,21 @@ impl LayerSurface {
 
     pub fn set_desktop_layer(&self, layer: Layer) {
         self.role.set_layer(layer);
-        self.role
-            .set_keyboard_interactivity(desktop_keyboard_mode(layer, self.role.version()));
         self.surface.commit();
+    }
+
+    pub fn update_desktop_keyboard(&mut self, layer: Layer, dialog_visible: bool) {
+        let preferred = desktop_keyboard_mode(layer, self.role.version());
+        let mode = if dialog_visible && preferred == KeyboardInteractivity::Exclusive {
+            KeyboardInteractivity::None
+        } else {
+            preferred
+        };
+        if mode != self.keyboard_mode {
+            self.keyboard_mode = mode;
+            self.role.set_keyboard_interactivity(mode);
+            self.surface.commit();
+        }
     }
 
     pub fn resize(&mut self, size: Point) {

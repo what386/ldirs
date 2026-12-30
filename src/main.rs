@@ -11,6 +11,7 @@ mod menu;
 mod paint;
 mod rename;
 mod surface;
+mod transfers;
 mod wayland;
 
 use std::path::PathBuf;

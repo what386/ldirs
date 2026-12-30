@@ -569,7 +569,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     state.keyboard_modifiers_changed();
                 }
             }
-            wl_keyboard::Event::Enter { .. } => state.keyboard_focused = true,
+            wl_keyboard::Event::Enter { .. } => {
+                state.keyboard_focused = true;
+                state.dirty = true;
+            }
             wl_keyboard::Event::Leave { .. } => {
                 state.keyboard_focused = false;
                 if let Some(keymap) = &mut state.keymap {

@@ -30,6 +30,14 @@ pub fn drop_target(cr: &Context, rect: Rect, accent: Color) -> Result<(), cairo:
     cr.stroke()
 }
 
+pub fn keyboard_focus(cr: &Context, rect: Rect) -> Result<(), cairo::Error> {
+    cr.save()?;
+    cr.set_dash(&[3.0, 3.0], 0.0);
+    let result = drop_target(cr, rect, [1.0; 4]);
+    cr.restore()?;
+    result
+}
+
 pub fn drag_count(cr: &Context, count: usize, config: &Config) -> Result<(), cairo::Error> {
     let caption = layout(cr, &count.to_string(), config, 12.0);
     let (width, height) = caption.pixel_size();
