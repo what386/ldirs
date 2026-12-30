@@ -7,7 +7,6 @@ use crate::{
     config::Config,
     desktop::{Point, Rect, Screen, Sort},
     drives::{DriveAction, DriveActions},
-    i18n::tr,
     paint::{fill, layout, pixbuf, text},
 };
 
@@ -21,6 +20,7 @@ pub enum Submenu {
 pub enum Action {
     Open,
     OpenWith,
+    NewFile,
     NewFolder,
     Cut,
     Copy,
@@ -43,6 +43,7 @@ impl Action {
         Some(match self {
             Self::Open => "document-open-symbolic",
             Self::OpenWith => "system-run-symbolic",
+            Self::NewFile => "document-new-symbolic",
             Self::NewFolder => "folder-new-symbolic",
             Self::Cut => "edit-cut-symbolic",
             Self::Copy => "edit-copy-symbolic",
@@ -62,13 +63,13 @@ impl Action {
 
     fn shortcut(self) -> Option<&'static str> {
         Some(match self {
-            Self::Cut => tr("Ctrl+X"),
-            Self::Copy => tr("Ctrl+C"),
-            Self::Paste => tr("Ctrl+V"),
+            Self::Cut => "Ctrl+X",
+            Self::Copy => "Ctrl+C",
+            Self::Paste => "Ctrl+V",
             Self::Rename => "F2",
-            Self::NewFolder => tr("Ctrl+Shift+N"),
-            Self::Trash => tr("Del"),
-            Self::Delete => tr("Shift+Del"),
+            Self::NewFolder => "Ctrl+Shift+N",
+            Self::Trash => "Del",
+            Self::Delete => "Shift+Del",
             _ => return None,
         })
     }
@@ -87,7 +88,7 @@ struct Item {
 impl Item {
     fn new(label: &'static str, action: Action) -> Self {
         Self {
-            label: tr(label),
+            label,
             action,
             separate: false,
             checked: false,
@@ -230,7 +231,10 @@ impl Menu {
         }
 
         if !options.clicked_item {
-            items.push(Item::new("New Folder", Action::NewFolder).separate());
+            items.extend([
+                Item::new("New File", Action::NewFile).separate(),
+                Item::new("New Folder", Action::NewFolder),
+            ]);
         }
 
         if options.clicked_item && options.local {
@@ -600,6 +604,11 @@ mod tests {
                 let rows = &menu.main.rows;
                 assert_eq!(
                     rows.iter()
+                        .any(|row| matches!(row.item.action, Action::NewFile)),
+                    !clicked_item
+                );
+                assert_eq!(
+                    rows.iter()
                         .any(|row| matches!(row.item.action, Action::Paste)),
                     !clicked_item
                 );
@@ -628,7 +637,7 @@ mod tests {
 
                 assert_eq!(cancel.is_some(), !clicked_item && can_cancel_cut);
                 if let Some(row) = cancel {
-                    assert_eq!(row.item.label, tr("Cancel"));
+                    assert_eq!(row.item.label, "Cancel");
                     let point = [
                         menu.main.rect.at[0] + 40,
                         menu.main.rect.at[1] + row.top + 2,

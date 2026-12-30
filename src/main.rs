@@ -6,7 +6,6 @@ mod config;
 mod desktop;
 mod drag;
 mod drives;
-mod i18n;
 mod menu;
 mod paint;
 mod rename;

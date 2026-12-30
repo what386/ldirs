@@ -35,7 +35,6 @@ use crate::{
     },
     drag::DragPreview,
     drives::{DriveAction, DriveWatch},
-    i18n::tr,
     menu::{self, Action, Menu},
     paint,
     rename::Rename,
@@ -915,9 +914,9 @@ impl App {
             self.desktop.move_group(origins, [0; 2]);
             let paste = Paste::into_folder(paths, folder, action);
             let title = if action == DndAction::Move {
-                tr("Move Into Folder")
+                "Move Into Folder"
             } else {
-                tr("Copy Into Folder")
+                "Copy Into Folder"
             };
 
             self.start_file_operation(title, |control| paste.run(control));
@@ -1096,7 +1095,7 @@ impl App {
                         if let Some(icon) = self.desktop.get(id)
                             && let Err(error) = icon.open(&self.config)
                         {
-                            message(tr("Open"), &error.to_string());
+                            message("Open", &error.to_string());
                         }
                     } else {
                         self.last_click = Some((id, timestamp, start));
@@ -1297,7 +1296,7 @@ impl App {
             .then(|| self.config.desktop.clone());
 
         if let Err(error) = self.clipboard.drop_files(folder) {
-            message(tr("Drop Files"), &error.to_string());
+            message("Drop Files", &error.to_string());
         }
     }
 
@@ -1307,8 +1306,8 @@ impl App {
         }
 
         match self.clipboard.request(folder) {
-            Ok(Some(paste)) => self.start_file_operation(tr("Paste"), |control| paste.run(control)),
-            Err(error) => message(tr("Paste"), &error),
+            Ok(Some(paste)) => self.start_file_operation("Paste", |control| paste.run(control)),
+            Err(error) => message("Paste", &error),
             Ok(None) => {}
         }
     }
@@ -1324,9 +1323,9 @@ impl App {
     fn poll_file_operations(&mut self) {
         match self.clipboard.poll() {
             Some((title, Ok(paste))) => {
-                self.start_file_operation(tr(title), |control| paste.run(control))
+                self.start_file_operation(title, |control| paste.run(control))
             }
-            Some((title, Err(error))) => message(tr(title), &error),
+            Some((title, Err(error))) => message(title, &error),
             None => {}
         }
 
@@ -1353,11 +1352,11 @@ impl App {
                     if result.cancelled {
                         feedback.insert(
                             0,
-                            tr("Operation cancelled. Completed items were kept.").to_owned(),
+                            "Operation cancelled. Completed items were kept.".to_owned(),
                         );
                     }
                     if result.skipped > 0 {
-                        feedback.push(format!("{} {}", tr("Items skipped:"), result.skipped));
+                        feedback.push(format!("Items skipped: {}", result.skipped));
                     }
                     if !feedback.is_empty() {
                         message(title, &feedback.join("\n"));
@@ -1366,7 +1365,7 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.transfer = None;
                     self.clipboard.finish_drop(false);
-                    message(title, tr("The file operation ended unexpectedly."));
+                    message(title, "The file operation ended unexpectedly.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1375,17 +1374,17 @@ impl App {
         if !self.file_operation_busy()
             && let Ok(paths) = self.delete_rx.try_recv()
         {
-            self.start_file_operation(tr("Delete Permanently"), |control| {
+            self.start_file_operation("Delete Permanently", |control| {
                 remove_paths(paths, true, control)
             });
         }
     }
 
-    fn new_folder(&mut self) {
-        let path = match create_folder(&self.config.desktop, tr("New Folder")) {
+    fn new_item(&mut self, name: &'static str, create: impl Fn(&Path) -> io::Result<()>) {
+        let path = match create_item(&self.config.desktop, name, create) {
             Ok(path) => path,
             Err(error) => {
-                message(tr("New Folder"), &error.to_string());
+                message(name, &error.to_string());
                 return;
             }
         };
@@ -1432,7 +1431,7 @@ impl App {
             Action::Open => {
                 for icon in icons {
                     if let Err(error) = icon.open(&self.config) {
-                        message(tr("Open"), &format!("{}: {error}", icon.path.display()));
+                        message("Open", &format!("{}: {error}", icon.path.display()));
                     }
                 }
             }
@@ -1441,7 +1440,10 @@ impl App {
                     open_with(&icon.path);
                 }
             }
-            Action::NewFolder => self.new_folder(),
+            Action::NewFile => {
+                self.new_item("New File", |path| fs::File::create_new(path).map(drop))
+            }
+            Action::NewFolder => self.new_item("New Folder", |path| fs::create_dir(path)),
             Action::Cut | Action::Copy => {
                 let paths: Vec<_> = icons
                     .into_iter()
@@ -1478,7 +1480,7 @@ impl App {
                     && !self.file_operation_busy()
                 {
                     let paths = icons.into_iter().map(|icon| icon.path).collect();
-                    self.start_file_operation(tr("Move to Trash"), |control| {
+                    self.start_file_operation("Move to Trash", |control| {
                         remove_paths(paths, false, control)
                     });
                 }
@@ -1489,9 +1491,9 @@ impl App {
                 }
 
                 let prompt = if icons.len() == 1 {
-                    tr("Delete '{name}' permanently?").replace("{name}", &icons[0].name)
+                    "Delete '{name}' permanently?".replace("{name}", &icons[0].name)
                 } else {
-                    tr("Delete {count} selected items permanently?")
+                    "Delete {count} selected items permanently?"
                         .replace("{count}", &icons.len().to_string())
                 };
 
@@ -1504,8 +1506,8 @@ impl App {
                 );
 
                 dialog.add_buttons(&[
-                    (tr("Cancel"), gtk::ResponseType::Cancel),
-                    (tr("Delete Permanently"), gtk::ResponseType::Accept),
+                    ("Cancel", gtk::ResponseType::Cancel),
+                    ("Delete Permanently", gtk::ResponseType::Accept),
                 ]);
                 dialog.set_default_response(gtk::ResponseType::Cancel);
                 let paths: Vec<_> = icons.into_iter().map(|icon| icon.path).collect();
@@ -1545,11 +1547,11 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\n\n");
 
-                message(tr("Properties"), &details);
+                message("Properties", &details);
             }
             Action::Folder => {
                 if let Err(error) = open_path(&self.config.desktop) {
-                    message(tr("Open Desktop Folder"), &error.to_string());
+                    message("Open Desktop Folder", &error.to_string());
                 }
             }
             Action::Drive(action) => {
@@ -1557,8 +1559,8 @@ impl App {
                     && icon.drive
                 {
                     let title = match action {
-                        DriveAction::Unmount => tr("Unmount"),
-                        DriveAction::Eject => tr("Eject"),
+                        DriveAction::Unmount => "Unmount",
+                        DriveAction::Eject => "Eject",
                     };
                     let name = icon.name.clone();
                     if !watch.run(&icon.path, action, move |result| {
@@ -1569,10 +1571,7 @@ impl App {
                             message(title, &format!("{name}: {error}"));
                         }
                     }) {
-                        message(
-                            title,
-                            tr("This action is no longer available for the drive."),
-                        );
+                        message(title, "This action is no longer available for the drive.");
                     }
                 }
             }
@@ -1582,7 +1581,7 @@ impl App {
             }
             Action::Hidden => {
                 if let Err(error) = self.desktop.toggle_hidden(&self.config) {
-                    message(tr("Show Hidden Files"), &error.to_string());
+                    message("Show Hidden Files", &error.to_string());
                 } else {
                     self.reload_files = true;
                 }
@@ -1668,7 +1667,7 @@ impl App {
                 xkb::Keysym::Return | xkb::Keysym::KP_Enter if self.navigation_ready() => {
                     if let Some(icon) = self.keyboard_icon.and_then(|id| self.desktop.get(id)) {
                         if let Err(error) = icon.open(&self.config) {
-                            message(tr("Open"), &format!("{}: {error}", icon.path.display()));
+                            message("Open", &format!("{}: {error}", icon.path.display()));
                         }
                     } else if self.selected.len() == 1 {
                         self.menu_action(Action::Open);
@@ -1771,7 +1770,7 @@ impl App {
                 )
                 .map_err(|error| error.to_string())
         } else {
-            Err(tr("Enter a single filename.").to_owned())
+            Err("Enter a single filename.".to_owned())
         };
 
         match result {
@@ -2207,7 +2206,11 @@ impl App {
     }
 }
 
-fn create_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
+fn create_item(
+    parent: &Path,
+    name: &str,
+    create: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     for suffix in 1..1000 {
         let path = if suffix == 1 {
             parent.join(name)
@@ -2215,27 +2218,27 @@ fn create_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
             parent.join(format!("{name} ({suffix})"))
         };
 
-        match fs::create_dir(&path) {
+        match create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
 
-    Err(io::Error::other(tr("Could not find a free folder name.")))
+    Err(io::Error::other("Could not find a free name."))
 }
 
 fn open_with(path: &Path) {
     let file = gio::File::for_path(path);
     let dialog = gtk::AppChooserDialog::new(gtk::Window::NONE, gtk::DialogFlags::empty(), &file);
-    dialog.set_title(tr("Open With…"));
+    dialog.set_title("Open With…");
     dialog.set_heading("");
     dialog.connect_response(move |dialog, response| {
         if response == gtk::ResponseType::Ok
             && let Some(app) = dialog.app_info()
             && let Err(error) = app.launch(std::slice::from_ref(&file), gio::AppLaunchContext::NONE)
         {
-            message(tr("Open With…"), &error.to_string());
+            message("Open With…", &error.to_string());
         }
 
         dialog.close();
@@ -2270,9 +2273,26 @@ mod tests {
         fs::write(&existing, "existing file").unwrap();
         fs::create_dir(desktop.path().join("New Folder (2)")).unwrap();
 
-        let created = create_folder(desktop.path(), "New Folder").unwrap();
+        let created =
+            create_item(desktop.path(), "New Folder", |path| fs::create_dir(path)).unwrap();
         assert_eq!(created, desktop.path().join("New Folder (3)"));
         assert!(created.is_dir());
+        assert_eq!(fs::read_to_string(existing).unwrap(), "existing file");
+    }
+
+    #[test]
+    fn new_file_uses_a_free_name_and_is_empty() {
+        let desktop = tempfile::tempdir().unwrap();
+        let existing = desktop.path().join("New File");
+        fs::write(&existing, "existing file").unwrap();
+        fs::create_dir(desktop.path().join("New File (2)")).unwrap();
+
+        let created = create_item(desktop.path(), "New File", |path| {
+            fs::File::create_new(path).map(drop)
+        })
+        .unwrap();
+        assert_eq!(created, desktop.path().join("New File (3)"));
+        assert_eq!(fs::read(created).unwrap(), b"");
         assert_eq!(fs::read_to_string(existing).unwrap(), "existing file");
     }
 }

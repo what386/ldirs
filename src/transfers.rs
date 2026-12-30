@@ -13,7 +13,6 @@ use wayland_client::protocol::wl_data_device_manager::DndAction;
 use crate::{
     clipboard::FileSelection,
     desktop::{DropLocation, DroppedItems},
-    i18n::tr,
 };
 
 #[derive(Clone, Copy)]
@@ -126,7 +125,7 @@ impl TransferDialog {
             title.into(),
             gtk::Window::NONE,
             gtk::DialogFlags::empty(),
-            &[(tr("Cancel"), gtk::ResponseType::Cancel)],
+            &[("Cancel", gtk::ResponseType::Cancel)],
         );
         dialog.set_default_size(360, -1);
         dialog.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
@@ -161,7 +160,7 @@ impl TransferDialog {
         self.dialog
             .set_response_sensitive(gtk::ResponseType::Cancel, !cancelled);
         self.filename.set_text(if cancelled {
-            tr("Cancelling…")
+            "Cancelling…"
         } else {
             &progress.name
         });
@@ -181,15 +180,15 @@ impl TransferDialog {
             gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
             gtk::MessageType::Question,
             gtk::ButtonsType::None,
-            tr("An item with this name already exists."),
+            "An item with this name already exists.",
         );
         dialog.set_secondary_text(Some(&conflict.target.to_string_lossy()));
-        dialog.add_button(tr("Cancel Transfer"), gtk::ResponseType::Cancel);
-        dialog.add_button(tr("Skip"), gtk::ResponseType::Reject);
+        dialog.add_button("Cancel Transfer", gtk::ResponseType::Cancel);
+        dialog.add_button("Skip", gtk::ResponseType::Reject);
         if conflict.replace {
-            dialog.add_button(tr("Replace"), gtk::ResponseType::Accept);
+            dialog.add_button("Replace", gtk::ResponseType::Accept);
         }
-        let keep_both = dialog.add_button(tr("Keep Both"), gtk::ResponseType::Apply);
+        let keep_both = dialog.add_button("Keep Both", gtk::ResponseType::Apply);
         dialog.set_default_response(gtk::ResponseType::Apply);
         let reply = std::cell::Cell::new(Some(conflict.reply));
         let cancellable = cancellable.clone();
