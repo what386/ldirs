@@ -1,7 +1,6 @@
 use std::{
     collections::HashSet,
-    ffi::OsString,
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, BorrowedFd},
@@ -29,8 +28,9 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 use crate::{
     app::App,
-    desktop::{DropLocation, DroppedItems},
+    desktop::DropLocation,
     drag::{self, DropOffer, OfferData, URI_LIST},
+    transfers::{Paste, PasteOrigin, PasteResult},
 };
 
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
@@ -231,29 +231,6 @@ enum PendingSource {
         offer: DropOffer,
         action: DndAction,
     },
-}
-
-#[derive(Clone, Copy)]
-enum PasteOrigin {
-    Clipboard(u64),
-    Internal,
-    Drop(DropLocation),
-}
-
-pub struct Paste {
-    folder: PathBuf,
-    selection: FileSelection,
-    origin: PasteOrigin,
-}
-
-#[derive(Default)]
-pub struct PasteResult {
-    pub moved: Vec<PathBuf>,
-    pub dropped: Option<DroppedItems>,
-    pub remaining: Vec<PathBuf>,
-    pub errors: Vec<String>,
-    cut: bool,
-    generation: Option<u64>,
 }
 
 pub struct Clipboard {
@@ -646,166 +623,6 @@ impl Clipboard {
     }
 }
 
-impl Paste {
-    pub fn into_folder(paths: Vec<PathBuf>, folder: PathBuf, action: DndAction) -> Self {
-        Self {
-            folder,
-            selection: FileSelection {
-                cut: action == DndAction::Move,
-                paths,
-            },
-            origin: PasteOrigin::Internal,
-        }
-    }
-
-    pub fn run(self) -> PasteResult {
-        let mut result = PasteResult {
-            moved: Vec::new(),
-            dropped: match self.origin {
-                PasteOrigin::Drop(location) => Some(DroppedItems {
-                    location,
-                    paths: Vec::new(),
-                }),
-                _ => None,
-            },
-            remaining: Vec::new(),
-            errors: Vec::new(),
-            cut: self.selection.cut,
-            generation: match self.origin {
-                PasteOrigin::Clipboard(generation) => Some(generation),
-                _ => None,
-            },
-        };
-
-        let mode = match (self.selection.cut, self.origin) {
-            (false, _) => TransferMode::Copy,
-            (true, PasteOrigin::Drop(_)) => TransferMode::DropMove,
-            (true, _) => TransferMode::Move,
-        };
-
-        for path in self.selection.paths {
-            match transfer(&path, &self.folder, mode) {
-                Ok(destination) => {
-                    if self.selection.cut {
-                        result.moved.push(path);
-                    }
-
-                    if let Some(drop) = &mut result.dropped {
-                        drop.paths.push(destination);
-                    }
-                }
-                Err(error) => {
-                    result.errors.push(format!("{}: {error}", path.display()));
-                    result.remaining.push(path);
-                }
-            }
-        }
-
-        result
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TransferMode {
-    Copy,
-    Move,
-    DropMove,
-}
-
-fn transfer(
-    source: &Path,
-    folder: &Path,
-    mode: TransferMode,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let filename = source
-        .file_name()
-        .ok_or_else(|| io::Error::other("Missing filename"))?;
-
-    let resolved_folder = folder.canonicalize()?;
-    let metadata = source.symlink_metadata()?;
-    if metadata.is_dir() && resolved_folder.starts_with(source.canonicalize()?) {
-        return Err(io::Error::other("A folder cannot be pasted into itself").into());
-    }
-
-    let original_folder = source
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing source folder"))?
-        .canonicalize()?;
-
-    if mode != TransferMode::Copy {
-        if resolved_folder != original_folder {
-            move_file(source, &resolved_folder.join(filename))?;
-        } else if mode == TransferMode::DropMove {
-            return Err(io::Error::other("The file is already in the drop destination").into());
-        }
-
-        return Ok(folder.join(filename));
-    }
-
-    // Stage the copy beside its destination before publishing it, so a failed copy leaves no partial item.
-    let staging = tempfile::tempdir_in(&resolved_folder)?;
-    let staged = staging.path().join("item");
-    copy_item(source, &staged)?;
-    let mut destination_name = filename.to_os_string();
-    for number in 1..1000 {
-        match move_file(&staged, &resolved_folder.join(&destination_name)) {
-            Ok(()) => return Ok(folder.join(destination_name)),
-            Err(error)
-                if error.matches(gio::IOErrorEnum::Exists)
-                    || error.matches(gio::IOErrorEnum::WouldMerge) =>
-            {
-                let mut name = OsString::from(source.file_stem().unwrap_or(filename));
-                if number == 1 {
-                    name.push(" (copy)");
-                } else {
-                    name.push(format!(" (copy {number})"));
-                }
-
-                if let Some(extension) = source.extension() {
-                    name.push(".");
-                    name.push(extension);
-                }
-
-                destination_name = name;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-
-    Err(io::Error::other("Could not find a free filename").into())
-}
-
-fn move_file(source: &Path, destination: &Path) -> Result<(), gtk::glib::Error> {
-    gio::File::for_path(source).move_(
-        &gio::File::for_path(destination),
-        gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-        gio::Cancellable::NONE,
-        None,
-    )
-}
-
-fn copy_item(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let kind = source.symlink_metadata()?.file_type();
-    if kind.is_dir() {
-        fs::create_dir(target)?;
-        for child in fs::read_dir(source)? {
-            let child = child?;
-            copy_item(&child.path(), &target.join(child.file_name()))?;
-        }
-    } else if kind.is_file() || kind.is_symlink() {
-        gio::File::for_path(source).copy(
-            &gio::File::for_path(target),
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-            gio::Cancellable::NONE,
-            None,
-        )?;
-    } else {
-        return Err(io::Error::other("Unsupported file type").into());
-    }
-
-    Ok(())
-}
-
 fn send(selection: &FileSelection, mime: &str, fd: std::os::fd::OwnedFd) {
     if let Some(data) = selection.data(mime) {
         std::thread::spawn(move || {
@@ -1008,7 +825,6 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<FileSelection>> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
 
     #[test]
     fn clipboard_round_trips_escaped_file_uris_and_cut_flags() {
@@ -1043,95 +859,5 @@ mod tests {
         ] {
             assert!(FileSelection::from_drop(invalid, DndAction::Move).is_err());
         }
-    }
-
-    #[test]
-    fn dropping_a_move_into_the_source_directory_does_not_confirm_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("item.txt");
-        fs::write(&source, "contents").unwrap();
-        let result = Paste {
-            folder: directory.path().to_path_buf(),
-            selection: FileSelection {
-                cut: true,
-                paths: vec![source.clone()],
-            },
-            origin: PasteOrigin::Drop(DropLocation {
-                screen: 0,
-                local: [30, 40],
-            }),
-        }
-        .run();
-
-        assert!(result.moved.is_empty());
-        assert_eq!(result.remaining, std::slice::from_ref(&source));
-        assert_eq!(result.errors.len(), 1);
-        assert_eq!(fs::read_to_string(source).unwrap(), "contents");
-    }
-
-    #[test]
-    fn copying_a_folder_beside_itself_keeps_both_and_preserves_links() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("Folder");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("contents"), "example").unwrap();
-        symlink("contents", source.join("link")).unwrap();
-        transfer(&source, root.path(), TransferMode::Copy).unwrap();
-        assert_eq!(
-            fs::read_to_string(source.join("contents")).unwrap(),
-            "example"
-        );
-
-        let copy = root.path().join("Folder (copy)");
-        assert_eq!(
-            fs::read_to_string(copy.join("contents")).unwrap(),
-            "example"
-        );
-
-        assert_eq!(
-            fs::read_link(copy.join("link")).unwrap(),
-            Path::new("contents")
-        );
-
-        assert!(transfer(&source, &source, TransferMode::Copy).is_err());
-    }
-
-    #[test]
-    fn drop_reports_the_actual_filename_after_a_copy_collision() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("item.txt");
-        fs::write(&source, "contents").unwrap();
-        let result = Paste {
-            folder: directory.path().to_path_buf(),
-            selection: FileSelection {
-                cut: false,
-                paths: vec![source],
-            },
-            origin: PasteOrigin::Drop(DropLocation {
-                screen: 7,
-                local: [300, 400],
-            }),
-        }
-        .run();
-
-        assert!(result.errors.is_empty());
-        let dropped = result.dropped.unwrap();
-        assert_eq!(dropped.location.screen, 7);
-        assert_eq!(dropped.location.local, [300, 400]);
-        assert_eq!(dropped.paths, [directory.path().join("item (copy).txt")]);
-    }
-
-    #[test]
-    fn cutting_into_an_occupied_destination_preserves_both_files() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("Destination");
-        fs::create_dir(&folder).unwrap();
-        let source = root.path().join("file.txt");
-        let target = folder.join("file.txt");
-        fs::write(&source, "source").unwrap();
-        fs::write(&target, "target").unwrap();
-        assert!(transfer(&source, &folder, TransferMode::Move).is_err());
-        assert_eq!(fs::read_to_string(&source).unwrap(), "source");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "target");
     }
 }

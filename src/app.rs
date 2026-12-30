@@ -27,19 +27,20 @@ use xkbcommon::xkb;
 
 use crate::{
     Args,
-    clipboard::{Clipboard, FileSelection, Paste, PasteResult},
+    clipboard::{Clipboard, FileSelection},
     config::Config,
     desktop::{
         Desktop, DropLocation, DroppedItems, Icon, Point, Rect, Screen, add, open_path, screen_for,
         sub,
     },
     drag::DragPreview,
-    drives::DriveWatch,
+    drives::{DriveAction, DriveWatch},
     i18n::tr,
     menu::{self, Action, Menu},
     paint,
     rename::Rename,
     surface::{Failure, Globals, LayerSurface, Output, SceneTile, Tile, TileKey},
+    transfers::{FileOperation, Paste, PasteResult, TransferContext, remove_paths},
 };
 
 pub const LEFT: u32 = 0x110;
@@ -47,6 +48,7 @@ const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 const ICON_CUT_STATE: usize = 6;
 const ICON_DROP_TARGET_STATE: usize = 12;
+const ICON_KEYBOARD_FOCUS_STATE: usize = 24;
 
 #[derive(Clone, Copy)]
 struct SelectionModifiers {
@@ -110,7 +112,7 @@ pub struct App {
     pub keymap: Option<xkb::State>,
     pub clipboard: Clipboard,
     pub input_serial: u32,
-    transfer: Option<(&'static str, mpsc::Receiver<PasteResult>)>,
+    transfer: Option<FileOperation>,
     pending_drops: Vec<DroppedItems>,
     save_positions_after_reload: bool,
     pub keyboard_focused: bool,
@@ -125,6 +127,7 @@ pub struct App {
     pub rename: Option<Rename>,
     selected: HashSet<u64>,
     selection_anchor: Option<u64>,
+    keyboard_icon: Option<u64>,
     hover: Option<u64>,
     hover_until: Option<Instant>,
     tooltip: bool,
@@ -195,6 +198,7 @@ impl App {
             rename: None,
             selected: HashSet::new(),
             selection_anchor: None,
+            keyboard_icon: None,
             hover: None,
             hover_until: None,
             tooltip: false,
@@ -284,6 +288,14 @@ impl App {
         }
 
         self.poll_file_operations();
+        let dialog_visible = gtk::Window::list_toplevels()
+            .iter()
+            .any(|window| window.is_visible());
+        for output in self.outputs.values_mut() {
+            if let Some(layer) = &mut output.layer {
+                layer.update_desktop_keyboard(self.config.layer, dialog_visible);
+            }
+        }
         let now = Instant::now();
         if now >= self.next_check && self.gesture.is_none() && self.file_drag.is_none() {
             self.next_check = now + Duration::from_secs(1);
@@ -353,6 +365,12 @@ impl App {
                 self.selection_anchor = None;
             }
 
+            if self
+                .keyboard_icon
+                .is_some_and(|id| self.desktop.get(id).is_none())
+            {
+                self.keyboard_icon = None;
+            }
             if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
                 self.set_hover(None);
             }
@@ -427,6 +445,7 @@ impl App {
             self.desktop = desktop;
             self.selected.clear();
             self.selection_anchor = None;
+            self.keyboard_icon = None;
             self.set_hover(None);
             self.last_click = None;
             self.icon_labels.clear();
@@ -661,7 +680,9 @@ impl App {
 
             self.set_hover(None);
             self.last_click = None;
-            if let Some((source, preview)) = self.start_file_drag(id, &origins, serial, queue) {
+            if let Some((source, preview)) =
+                self.start_file_drag(id, start, &origins, serial, queue)
+            {
                 self.file_drag = Some(FileDrag {
                     source,
                     _preview: preview,
@@ -742,6 +763,7 @@ impl App {
     fn start_file_drag(
         &self,
         id: u64,
+        start: Point,
         origins: &HashMap<u64, Point>,
         serial: u32,
         queue: &QueueHandle<Self>,
@@ -796,7 +818,9 @@ impl App {
         )?;
 
         if let Some(preview) = &preview {
-            preview.show();
+            // Wayland anchors the preview at the pointer. Keep the original grab point
+            // within the icon tile, including when the drag starts on the filename.
+            preview.show(sub(anchor.at, start));
         }
 
         Some((source, preview))
@@ -888,7 +912,7 @@ impl App {
                 tr("Copy Into Folder")
             };
 
-            self.start_file_operation(title, || paste.run());
+            self.start_file_operation(title, |control| paste.run(control));
             true
         } else {
             if let Some(at) = at {
@@ -1116,6 +1140,7 @@ impl App {
             return;
         }
 
+        self.dirty |= self.keyboard_icon.take().is_some();
         let hit = self.hit(at);
         let modifiers = self.selection_modifiers();
         self.tooltip = false;
@@ -1168,6 +1193,13 @@ impl App {
                         clipboard_has_files: self.clipboard.has_files(),
                         can_cancel_cut: self.can_cancel_cut(),
                         folder_selected: self.selected.len() == 1 && is_folder,
+                        drive_actions: hit
+                            .filter(|_| self.selected.len() == 1)
+                            .and_then(|id| self.desktop.get(id))
+                            .filter(|icon| icon.drive)
+                            .zip(self.drive_watch.as_ref())
+                            .map(|(icon, watch)| watch.actions(&icon.path))
+                            .unwrap_or_default(),
                         show_hidden: self.desktop.show_hidden(&self.config),
                         keyboard_shortcuts: self.keyboard_focused
                             || (self.keyboard.is_some()
@@ -1212,6 +1244,7 @@ impl App {
         self.dismiss_menu();
         self.selected.clear();
         self.selection_anchor = None;
+        self.keyboard_icon = None;
     }
 
     fn dismiss_menu(&mut self) {
@@ -1266,7 +1299,7 @@ impl App {
         }
 
         match self.clipboard.request(folder) {
-            Ok(Some(paste)) => self.start_file_operation(tr("Paste"), || paste.run()),
+            Ok(Some(paste)) => self.start_file_operation(tr("Paste"), |control| paste.run(control)),
             Err(error) => message(tr("Paste"), &error),
             Ok(None) => {}
         }
@@ -1275,25 +1308,23 @@ impl App {
     fn start_file_operation(
         &mut self,
         title: &'static str,
-        run: impl FnOnce() -> PasteResult + Send + 'static,
+        run: impl FnOnce(&TransferContext) -> PasteResult + Send + 'static,
     ) {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(run());
-        });
-        self.transfer = Some((title, receiver));
+        self.transfer = Some(FileOperation::start(title, run));
     }
 
     fn poll_file_operations(&mut self) {
         match self.clipboard.poll() {
-            Some((title, Ok(paste))) => self.start_file_operation(tr(title), || paste.run()),
+            Some((title, Ok(paste))) => {
+                self.start_file_operation(tr(title), |control| paste.run(control))
+            }
             Some((title, Err(error))) => message(tr(title), &error),
             None => {}
         }
 
-        if let Some((title, transfer)) = &self.transfer {
-            let title = *title;
-            match transfer.try_recv() {
+        if let Some(transfer) = &mut self.transfer {
+            let title = transfer.title;
+            match transfer.poll() {
                 Ok(result) => {
                     self.transfer = None;
                     for path in &result.moved {
@@ -1304,17 +1335,30 @@ impl App {
                     }
 
                     self.clipboard.finish(&result, self.input_serial);
-                    self.clipboard.finish_drop(result.errors.is_empty());
+                    self.clipboard.finish_drop(
+                        result.errors.is_empty() && !result.cancelled && result.skipped == 0,
+                    );
                     self.pending_drops.extend(result.dropped);
                     self.reload_files = true;
                     self.dirty = true;
-                    if !result.errors.is_empty() {
-                        message(title, &result.errors.join("\n"));
+                    let mut feedback = result.errors;
+                    if result.cancelled {
+                        feedback.insert(
+                            0,
+                            tr("Operation cancelled. Completed items were kept.").to_owned(),
+                        );
+                    }
+                    if result.skipped > 0 {
+                        feedback.push(format!("{} {}", tr("Items skipped:"), result.skipped));
+                    }
+                    if !feedback.is_empty() {
+                        message(title, &feedback.join("\n"));
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.transfer = None;
                     self.clipboard.finish_drop(false);
+                    message(title, tr("The file operation ended unexpectedly."));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1323,7 +1367,9 @@ impl App {
         if !self.file_operation_busy()
             && let Ok(paths) = self.delete_rx.try_recv()
         {
-            self.start_file_operation(tr("Delete Permanently"), || remove_paths(paths, true));
+            self.start_file_operation(tr("Delete Permanently"), |control| {
+                remove_paths(paths, true, control)
+            });
         }
     }
 
@@ -1424,7 +1470,9 @@ impl App {
                     && !self.file_operation_busy()
                 {
                     let paths = icons.into_iter().map(|icon| icon.path).collect();
-                    self.start_file_operation(tr("Move to Trash"), || remove_paths(paths, false));
+                    self.start_file_operation(tr("Move to Trash"), |control| {
+                        remove_paths(paths, false, control)
+                    });
                 }
             }
             Action::Delete => {
@@ -1496,6 +1544,30 @@ impl App {
                     message(tr("Open Desktop Folder"), &error.to_string());
                 }
             }
+            Action::Drive(action) => {
+                if let ([icon], Some(watch)) = (icons.as_slice(), self.drive_watch.as_ref())
+                    && icon.drive
+                {
+                    let title = match action {
+                        DriveAction::Unmount => tr("Unmount"),
+                        DriveAction::Eject => tr("Eject"),
+                    };
+                    let name = icon.name.clone();
+                    if !watch.run(&icon.path, action, move |result| {
+                        if let Err(error) = result
+                            && !error.matches(gio::IOErrorEnum::Cancelled)
+                            && !error.matches(gio::IOErrorEnum::FailedHandled)
+                        {
+                            message(title, &format!("{name}: {error}"));
+                        }
+                    }) {
+                        message(
+                            title,
+                            tr("This action is no longer available for the drive."),
+                        );
+                    }
+                }
+            }
             Action::Sort(order) => {
                 self.desktop.sort(order, &self.config, &self.screens);
                 self.desktop.save(&self.config, &self.screens);
@@ -1522,6 +1594,7 @@ impl App {
 
         let area = self.icon_labels[&icon.id].edit_area(icon.at, tile.size[0]);
         self.rename = Some(Rename::new(icon, screen.id, area));
+        self.keyboard_icon = None;
         self.set_hover(None);
         self.last_click = None;
         self.dirty = true;
@@ -1532,6 +1605,13 @@ impl App {
     }
 
     pub fn key_pressed(&mut self, key: u32) {
+        if gtk::Window::list_toplevels()
+            .iter()
+            .any(|window| window.is_visible())
+        {
+            return;
+        }
+
         let Some(map) = &self.keymap else {
             return;
         };
@@ -1556,6 +1636,36 @@ impl App {
         } else {
             match symbol {
                 xkb::Keysym::Escape => self.escape(),
+                xkb::Keysym::Left | xkb::Keysym::KP_Left => self.navigate(0, -1, ctrl, shift),
+                xkb::Keysym::Right | xkb::Keysym::KP_Right => self.navigate(0, 1, ctrl, shift),
+                xkb::Keysym::Up | xkb::Keysym::KP_Up => self.navigate(1, -1, ctrl, shift),
+                xkb::Keysym::Down | xkb::Keysym::KP_Down => self.navigate(1, 1, ctrl, shift),
+                xkb::Keysym::a | xkb::Keysym::A if ctrl && self.navigation_ready() => {
+                    self.selected
+                        .extend(self.desktop.icons.iter().map(|icon| icon.id));
+                    self.dirty = true;
+                }
+                xkb::Keysym::space if ctrl && self.navigation_ready() => {
+                    if let Some(id) = self.keyboard_icon {
+                        self.select_icon(
+                            id,
+                            SelectionModifiers {
+                                control: true,
+                                shift: false,
+                            },
+                        );
+                        self.dirty = true;
+                    }
+                }
+                xkb::Keysym::Return | xkb::Keysym::KP_Enter if self.navigation_ready() => {
+                    if let Some(icon) = self.keyboard_icon.and_then(|id| self.desktop.get(id)) {
+                        if let Err(error) = icon.open(&self.config) {
+                            message(tr("Open"), &format!("{}: {error}", icon.path.display()));
+                        }
+                    } else if self.selected.len() == 1 {
+                        self.menu_action(Action::Open);
+                    }
+                }
                 xkb::Keysym::x | xkb::Keysym::X if ctrl => self.menu_action(Action::Cut),
                 xkb::Keysym::c | xkb::Keysym::C if ctrl => self.menu_action(Action::Copy),
                 xkb::Keysym::v | xkb::Keysym::V if ctrl => self.menu_action(Action::Paste),
@@ -1571,6 +1681,55 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    fn navigation_ready(&self) -> bool {
+        self.gesture.is_none() && self.file_drag.is_none() && self.menu.is_none()
+    }
+
+    fn navigate(&mut self, axis: usize, direction: i64, control: bool, shift: bool) {
+        if !self.navigation_ready() {
+            return;
+        }
+
+        let current = self
+            .keyboard_icon
+            .or(self.selection_anchor)
+            .and_then(|id| self.desktop.get(id))
+            .or_else(|| {
+                self.desktop
+                    .icons
+                    .iter()
+                    .find(|icon| self.selected.contains(&icon.id))
+            });
+        let next = match current {
+            Some(icon) => self.desktop.neighbor(icon, axis, direction),
+            None => self
+                .desktop
+                .icons
+                .iter()
+                .min_by_key(|icon| {
+                    (
+                        i64::from(icon.at[axis]) * direction,
+                        icon.at[1 - axis],
+                        icon.id,
+                    )
+                })
+                .map(|icon| icon.id),
+        };
+        let Some(id) = next else {
+            return;
+        };
+
+        self.keyboard_icon = Some(id);
+        if shift {
+            self.selection_anchor = self.selection_anchor.or(current.map(|icon| icon.id));
+            self.select_icon(id, SelectionModifiers { control, shift });
+        } else if !control {
+            self.selected.clear();
+            self.select_icon(id, SelectionModifiers { control, shift });
+        }
+        self.dirty = true;
     }
 
     fn commit_rename(&mut self) {
@@ -1808,7 +1967,11 @@ impl App {
                         state: state
                             + 3 * usize::from(editing)
                             + ICON_CUT_STATE * usize::from(self.clipboard.is_cut(&icon.path))
-                            + ICON_DROP_TARGET_STATE * usize::from(is_target),
+                            + ICON_DROP_TARGET_STATE * usize::from(is_target)
+                            + ICON_KEYBOARD_FOCUS_STATE
+                                * usize::from(
+                                    self.keyboard_focused && self.keyboard_icon == Some(icon.id),
+                                ),
                     },
                     Some(index),
                 );
@@ -1978,6 +2141,9 @@ impl App {
                                     self.config.selection_bg,
                                 )?;
                             }
+                            if item.state >= ICON_KEYBOARD_FOCUS_STATE {
+                                paint::keyboard_focus(cr, label.hit([0; 2]))?;
+                            }
 
                             Ok(())
                         }
@@ -2052,34 +2218,6 @@ fn open_with(path: &Path) {
     });
     dialog.show_all();
     dialog.present();
-}
-
-fn remove_paths(paths: Vec<PathBuf>, permanent: bool) -> PasteResult {
-    let mut result = PasteResult::default();
-    for path in paths {
-        let removal = if permanent {
-            path.symlink_metadata()
-                .and_then(|meta| {
-                    if meta.is_dir() {
-                        fs::remove_dir_all(&path)
-                    } else {
-                        fs::remove_file(&path)
-                    }
-                })
-                .map_err(|error| error.to_string())
-        } else {
-            gio::File::for_path(&path)
-                .trash(gio::Cancellable::NONE)
-                .map_err(|error| error.to_string())
-        };
-
-        match removal {
-            Ok(()) => result.moved.push(path),
-            Err(error) => result.errors.push(format!("{}: {error}", path.display())),
-        }
-    }
-
-    result
 }
 
 fn message(title: &str, text: &str) {

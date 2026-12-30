@@ -1,0 +1,782 @@
+use std::{
+    ffi::OsString,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use gtk::{gio, glib, pango, prelude::*};
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+
+use crate::{
+    clipboard::FileSelection,
+    desktop::{DropLocation, DroppedItems},
+    i18n::tr,
+};
+
+#[derive(Clone, Copy)]
+pub enum PasteOrigin {
+    Clipboard(u64),
+    Internal,
+    Drop(DropLocation),
+}
+
+pub struct Paste {
+    pub folder: PathBuf,
+    pub selection: FileSelection,
+    pub origin: PasteOrigin,
+}
+
+#[derive(Default)]
+pub struct PasteResult {
+    pub moved: Vec<PathBuf>,
+    pub dropped: Option<DroppedItems>,
+    pub remaining: Vec<PathBuf>,
+    pub errors: Vec<String>,
+    pub cut: bool,
+    pub generation: Option<u64>,
+    pub cancelled: bool,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Default)]
+struct Progress {
+    name: String,
+    index: usize,
+    total: usize,
+    bytes: Option<(i64, i64)>,
+}
+
+#[derive(Clone, Copy)]
+enum CollisionChoice {
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+struct Conflict {
+    target: PathBuf,
+    replace: bool,
+    reply: mpsc::Sender<CollisionChoice>,
+}
+
+pub struct TransferContext {
+    progress: Arc<Mutex<Progress>>,
+    cancellable: gio::Cancellable,
+    conflicts: mpsc::Sender<Conflict>,
+}
+
+impl TransferContext {
+    fn item(&self, path: &Path, index: usize, total: usize) {
+        *self.progress.lock().unwrap() = Progress {
+            name: path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            index,
+            total,
+            bytes: None,
+        };
+    }
+
+    fn bytes(&self, done: i64, total: i64) {
+        self.progress.lock().unwrap().bytes = (total > 0).then_some((done, total));
+    }
+
+    fn conflict(
+        &self,
+        target: PathBuf,
+        replace: bool,
+    ) -> Result<CollisionChoice, Box<dyn std::error::Error>> {
+        let (reply, choice) = mpsc::channel();
+        self.conflicts
+            .send(Conflict {
+                target,
+                replace,
+                reply,
+            })
+            .map_err(|_| io::Error::other("The file transfer window closed"))?;
+        loop {
+            self.check_cancelled()?;
+            match choice.recv_timeout(Duration::from_millis(100)) {
+                Ok(choice) => return Ok(choice),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(CollisionChoice::Skip),
+            }
+        }
+    }
+
+    fn check_cancelled(&self) -> Result<(), glib::Error> {
+        self.cancellable.set_error_if_cancelled()
+    }
+}
+
+struct TransferDialog {
+    dialog: gtk::Dialog,
+    filename: gtk::Label,
+    bar: gtk::ProgressBar,
+}
+
+impl TransferDialog {
+    fn new(title: &str, cancellable: &gio::Cancellable) -> Self {
+        let dialog = gtk::Dialog::with_buttons(
+            title.into(),
+            gtk::Window::NONE,
+            gtk::DialogFlags::empty(),
+            &[(tr("Cancel"), gtk::ResponseType::Cancel)],
+        );
+        dialog.set_default_size(360, -1);
+        dialog.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
+        dialog.set_resizable(false);
+        let area = dialog.content_area();
+        area.set_border_width(16);
+        area.set_spacing(8);
+        let filename = gtk::Label::new(None);
+        filename.set_xalign(0.0);
+        filename.set_ellipsize(pango::EllipsizeMode::Middle);
+        let bar = gtk::ProgressBar::new();
+        bar.set_show_text(true);
+        area.add(&filename);
+        area.add(&bar);
+        let cancel = cancellable.clone();
+        dialog.connect_response(move |_, _| cancel.cancel());
+        let cancel = cancellable.clone();
+        dialog.connect_delete_event(move |_, _| {
+            cancel.cancel();
+            glib::Propagation::Stop
+        });
+        dialog.show_all();
+        dialog.present();
+        Self {
+            dialog,
+            filename,
+            bar,
+        }
+    }
+
+    fn update(&self, progress: &Progress, cancelled: bool) {
+        self.dialog
+            .set_response_sensitive(gtk::ResponseType::Cancel, !cancelled);
+        self.filename.set_text(if cancelled {
+            tr("Cancelling…")
+        } else {
+            &progress.name
+        });
+        if let Some((done, total)) = progress.bytes {
+            self.bar
+                .set_fraction((done as f64 / total as f64).clamp(0.0, 1.0));
+        } else {
+            self.bar.pulse();
+        }
+        self.bar
+            .set_text(Some(&format!("{} / {}", progress.index, progress.total)));
+    }
+
+    fn ask(&self, conflict: Conflict, cancellable: &gio::Cancellable) -> gtk::MessageDialog {
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.dialog),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Question,
+            gtk::ButtonsType::None,
+            tr("An item with this name already exists."),
+        );
+        dialog.set_secondary_text(Some(&conflict.target.to_string_lossy()));
+        dialog.add_button(tr("Cancel Transfer"), gtk::ResponseType::Cancel);
+        dialog.add_button(tr("Skip"), gtk::ResponseType::Reject);
+        if conflict.replace {
+            dialog.add_button(tr("Replace"), gtk::ResponseType::Accept);
+        }
+        let keep_both = dialog.add_button(tr("Keep Both"), gtk::ResponseType::Apply);
+        dialog.set_default_response(gtk::ResponseType::Apply);
+        let reply = std::cell::Cell::new(Some(conflict.reply));
+        let cancellable = cancellable.clone();
+        dialog.connect_response(move |dialog, response| {
+            if response == gtk::ResponseType::Cancel {
+                cancellable.cancel();
+            }
+            let choice = match response {
+                gtk::ResponseType::Accept if conflict.replace => CollisionChoice::Replace,
+                gtk::ResponseType::Apply => CollisionChoice::KeepBoth,
+                _ => CollisionChoice::Skip,
+            };
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(choice);
+            }
+            dialog.hide();
+        });
+        dialog.show_all();
+        keep_both.grab_focus();
+        dialog.present();
+        dialog
+    }
+}
+
+pub struct FileOperation {
+    pub title: &'static str,
+    result: mpsc::Receiver<PasteResult>,
+    progress: Arc<Mutex<Progress>>,
+    conflicts: mpsc::Receiver<Conflict>,
+    cancellable: gio::Cancellable,
+    started: Instant,
+    last_update: Instant,
+    dialog: Option<TransferDialog>,
+    question: Option<gtk::MessageDialog>,
+}
+
+impl FileOperation {
+    pub fn start(
+        title: &'static str,
+        run: impl FnOnce(&TransferContext) -> PasteResult + Send + 'static,
+    ) -> Self {
+        let (sender, result) = mpsc::channel();
+        let (conflict_sender, conflicts) = mpsc::channel();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let cancellable = gio::Cancellable::new();
+        let control = TransferContext {
+            progress: progress.clone(),
+            cancellable: cancellable.clone(),
+            conflicts: conflict_sender,
+        };
+        std::thread::spawn(move || {
+            let _ = sender.send(run(&control));
+        });
+        let started = Instant::now();
+        Self {
+            title,
+            result,
+            progress,
+            conflicts,
+            cancellable,
+            started,
+            last_update: started,
+            dialog: None,
+            question: None,
+        }
+    }
+
+    pub fn poll(&mut self) -> Result<PasteResult, mpsc::TryRecvError> {
+        let result = self.result.try_recv();
+        if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return result;
+        }
+
+        let conflict = self.conflicts.try_recv().ok();
+        if conflict.is_some() || self.started.elapsed() >= Duration::from_millis(350) {
+            let dialog = self
+                .dialog
+                .get_or_insert_with(|| TransferDialog::new(self.title, &self.cancellable));
+            if let Some(conflict) = conflict {
+                if let Some(question) = self.question.take() {
+                    // The question is owned by this operation and is discarded on the GTK thread.
+                    unsafe { question.destroy() };
+                }
+                self.question = Some(dialog.ask(conflict, &self.cancellable));
+            }
+            if self.last_update.elapsed() >= Duration::from_millis(80) {
+                self.last_update = Instant::now();
+                let progress = self.progress.lock().unwrap().clone();
+                dialog.update(&progress, self.cancellable.is_cancelled());
+            }
+        }
+        result
+    }
+}
+
+impl Drop for FileOperation {
+    fn drop(&mut self) {
+        self.cancellable.cancel();
+        if let Some(question) = self.question.take() {
+            // GTK top-level windows must be destroyed explicitly. These are no longer used.
+            unsafe { question.destroy() };
+        }
+        if let Some(dialog) = self.dialog.take() {
+            unsafe { dialog.dialog.destroy() };
+        }
+    }
+}
+
+impl Paste {
+    pub fn into_folder(paths: Vec<PathBuf>, folder: PathBuf, action: DndAction) -> Self {
+        Self {
+            folder,
+            selection: FileSelection {
+                cut: action == DndAction::Move,
+                paths,
+            },
+            origin: PasteOrigin::Internal,
+        }
+    }
+
+    pub fn run(self, control: &TransferContext) -> PasteResult {
+        let mut result = PasteResult {
+            dropped: match self.origin {
+                PasteOrigin::Drop(location) => Some(DroppedItems {
+                    location,
+                    paths: Vec::new(),
+                }),
+                _ => None,
+            },
+            cut: self.selection.cut,
+            generation: match self.origin {
+                PasteOrigin::Clipboard(generation) => Some(generation),
+                _ => None,
+            },
+            ..PasteResult::default()
+        };
+        let mode = match (self.selection.cut, self.origin) {
+            (false, _) => TransferMode::Copy,
+            (true, PasteOrigin::Drop(_)) => TransferMode::DropMove,
+            (true, _) => TransferMode::Move,
+        };
+
+        let total = self.selection.paths.len();
+        let mut paths = self.selection.paths.into_iter().enumerate();
+        while let Some((index, path)) = paths.next() {
+            control.item(&path, index + 1, total);
+            match transfer(&path, &self.folder, mode, control) {
+                Ok(Some(destination)) => {
+                    if self.selection.cut {
+                        result.moved.push(path);
+                    }
+                    if let Some(drop) = &mut result.dropped {
+                        drop.paths.push(destination);
+                    }
+                }
+                Ok(None) => {
+                    result.skipped += 1;
+                    result.remaining.push(path);
+                }
+                Err(_) if control.cancellable.is_cancelled() => {
+                    result.cancelled = true;
+                    result.remaining.push(path);
+                    result.remaining.extend(paths.map(|(_, path)| path));
+                    break;
+                }
+                Err(error) => {
+                    result.errors.push(format!("{}: {error}", path.display()));
+                    result.remaining.push(path);
+                }
+            }
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    Copy,
+    Move,
+    DropMove,
+}
+
+fn transfer(
+    source: &Path,
+    folder: &Path,
+    mode: TransferMode,
+    control: &TransferContext,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    control.check_cancelled()?;
+    let filename = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing filename"))?;
+    let resolved_folder = folder.canonicalize()?;
+    let metadata = source.symlink_metadata()?;
+    if metadata.is_dir() && resolved_folder.starts_with(source.canonicalize()?) {
+        return Err(io::Error::other("A folder cannot be pasted into itself").into());
+    }
+
+    if mode != TransferMode::Copy {
+        let original = source
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing source folder"))?;
+        if resolved_folder == original.canonicalize()? {
+            return if mode == TransferMode::Move {
+                Ok(Some(folder.join(filename)))
+            } else {
+                Err(io::Error::other("The file is already in the drop destination").into())
+            };
+        }
+    }
+
+    let target = resolved_folder.join(filename);
+    let existing = target.symlink_metadata().ok();
+    let replace = if let Some(entry) = &existing {
+        let can_replace = metadata.is_file()
+            && entry.is_file()
+            && (mode == TransferMode::Copy || entry.dev() == metadata.dev())
+            && (entry.dev(), entry.ino()) != (metadata.dev(), metadata.ino());
+        match control.conflict(target.clone(), can_replace)? {
+            CollisionChoice::Skip => return Ok(None),
+            CollisionChoice::KeepBoth => None,
+            CollisionChoice::Replace if can_replace => Some(entry),
+            CollisionChoice::Replace => {
+                return Err(io::Error::other("Replacing this item is unavailable").into());
+            }
+        }
+    } else {
+        None
+    };
+
+    // Stage copies until complete so a cancellation never publishes a partial copy.
+    let staging = (mode == TransferMode::Copy)
+        .then(|| tempfile::tempdir_in(&resolved_folder))
+        .transpose()?;
+    let staged = staging.as_ref().map(|dir| dir.path().join("item"));
+    if let Some(staged) = &staged {
+        copy_item(source, staged, control, true)?;
+    }
+    let item = staged.as_deref().unwrap_or(source);
+    if let Some(original) = replace {
+        control.check_cancelled()?;
+        replace_file(item, &target, original)?;
+        return Ok(Some(folder.join(filename)));
+    }
+
+    let start = usize::from(existing.is_some());
+    for number in start..1000 {
+        control.check_cancelled()?;
+        let name = if number == 0 {
+            filename.to_os_string()
+        } else {
+            copy_name(source, number)
+        };
+        let target = resolved_folder.join(&name);
+        match gio::File::for_path(item).move_(
+            &gio::File::for_path(&target),
+            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            Some(&control.cancellable),
+            staged
+                .is_none()
+                .then_some(&mut |done, total| control.bytes(done, total)),
+        ) {
+            Ok(()) => return Ok(Some(folder.join(name))),
+            Err(error)
+                if error.matches(gio::IOErrorEnum::Exists)
+                    || error.matches(gio::IOErrorEnum::WouldMerge) =>
+            {
+                if number == 0 && matches!(control.conflict(target, false)?, CollisionChoice::Skip)
+                {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    Err(io::Error::other("Could not find a free filename").into())
+}
+
+fn replace_file(source: &Path, target: &Path, original: &fs::Metadata) -> io::Result<()> {
+    let current = target.symlink_metadata()?;
+    if !current.is_file()
+        || (
+            current.dev(),
+            current.ino(),
+            current.len(),
+            current.modified()?,
+        ) != (
+            original.dev(),
+            original.ino(),
+            original.len(),
+            original.modified()?,
+        )
+    {
+        return Err(io::Error::other(
+            "The destination changed during the transfer",
+        ));
+    }
+    fs::rename(source, target)
+}
+
+fn copy_name(source: &Path, number: usize) -> OsString {
+    let mut name = source
+        .file_stem()
+        .unwrap_or(source.as_os_str())
+        .to_os_string();
+    if number == 1 {
+        name.push(" (copy)");
+    } else {
+        name.push(format!(" (copy {number})"));
+    }
+    if let Some(extension) = source.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    name
+}
+
+fn copy_item(
+    source: &Path,
+    target: &Path,
+    control: &TransferContext,
+    show_bytes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    control.check_cancelled()?;
+    let kind = source.symlink_metadata()?.file_type();
+    if kind.is_dir() {
+        fs::create_dir(target)?;
+        for child in fs::read_dir(source)? {
+            let child = child?;
+            copy_item(
+                &child.path(),
+                &target.join(child.file_name()),
+                control,
+                false,
+            )?;
+        }
+    } else if kind.is_file() || kind.is_symlink() {
+        gio::File::for_path(source).copy(
+            &gio::File::for_path(target),
+            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            Some(&control.cancellable),
+            show_bytes.then_some(&mut |done, total| control.bytes(done, total)),
+        )?;
+    } else {
+        return Err(io::Error::other("Unsupported file type").into());
+    }
+    Ok(())
+}
+pub fn remove_paths(
+    paths: Vec<PathBuf>,
+    permanent: bool,
+    control: &TransferContext,
+) -> PasteResult {
+    let mut result = PasteResult::default();
+    let total = paths.len();
+    for (index, path) in paths.into_iter().enumerate() {
+        if control.cancellable.is_cancelled() {
+            result.cancelled = true;
+            break;
+        }
+        control.item(&path, index + 1, total);
+        let removal = if permanent {
+            path.symlink_metadata()
+                .and_then(|meta| {
+                    if meta.is_dir() {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    }
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            gio::File::for_path(&path)
+                .trash(Some(&control.cancellable))
+                .map_err(|error| error.to_string())
+        };
+
+        match removal {
+            Ok(()) => result.moved.push(path),
+            Err(_) if control.cancellable.is_cancelled() => {
+                result.cancelled = true;
+                break;
+            }
+            Err(error) => result.errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn context(choice: CollisionChoice) -> TransferContext {
+        let (sender, receiver) = mpsc::channel::<Conflict>();
+        std::thread::spawn(move || {
+            for conflict in receiver {
+                conflict.reply.send(choice).unwrap();
+            }
+        });
+        TransferContext {
+            progress: Arc::default(),
+            cancellable: gio::Cancellable::new(),
+            conflicts: sender,
+        }
+    }
+
+    #[test]
+    fn dropping_a_move_into_the_source_directory_does_not_confirm_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("item.txt");
+        fs::write(&source, "contents").unwrap();
+        let result = Paste {
+            folder: directory.path().to_path_buf(),
+            selection: FileSelection {
+                cut: true,
+                paths: vec![source.clone()],
+            },
+            origin: PasteOrigin::Drop(DropLocation {
+                screen: 0,
+                local: [30, 40],
+            }),
+        }
+        .run(&context(CollisionChoice::KeepBoth));
+
+        assert!(result.moved.is_empty());
+        assert_eq!(result.remaining, std::slice::from_ref(&source));
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(fs::read_to_string(source).unwrap(), "contents");
+    }
+
+    #[test]
+    fn copying_a_folder_beside_itself_keeps_both_and_preserves_links() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("Folder");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("contents"), "example").unwrap();
+        symlink("contents", source.join("link")).unwrap();
+        transfer(
+            &source,
+            root.path(),
+            TransferMode::Copy,
+            &context(CollisionChoice::KeepBoth),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(source.join("contents")).unwrap(),
+            "example"
+        );
+
+        let copy = root.path().join("Folder (copy)");
+        assert_eq!(
+            fs::read_to_string(copy.join("contents")).unwrap(),
+            "example"
+        );
+
+        assert_eq!(
+            fs::read_link(copy.join("link")).unwrap(),
+            Path::new("contents")
+        );
+
+        assert!(
+            transfer(
+                &source,
+                &source,
+                TransferMode::Copy,
+                &context(CollisionChoice::KeepBoth)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn drop_reports_the_actual_filename_after_a_copy_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("item.txt");
+        fs::write(&source, "contents").unwrap();
+        let result = Paste {
+            folder: directory.path().to_path_buf(),
+            selection: FileSelection {
+                cut: false,
+                paths: vec![source],
+            },
+            origin: PasteOrigin::Drop(DropLocation {
+                screen: 7,
+                local: [300, 400],
+            }),
+        }
+        .run(&context(CollisionChoice::KeepBoth));
+
+        assert!(result.errors.is_empty());
+        let dropped = result.dropped.unwrap();
+        assert_eq!(dropped.location.screen, 7);
+        assert_eq!(dropped.location.local, [300, 400]);
+        assert_eq!(dropped.paths, [directory.path().join("item (copy).txt")]);
+    }
+
+    #[test]
+    fn cutting_into_an_occupied_destination_preserves_both_files() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Destination");
+        fs::create_dir(&folder).unwrap();
+        let source = root.path().join("file.txt");
+        let target = folder.join("file.txt");
+        fs::write(&source, "source").unwrap();
+        fs::write(&target, "target").unwrap();
+        assert_eq!(
+            transfer(
+                &source,
+                &folder,
+                TransferMode::Move,
+                &context(CollisionChoice::Skip)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target");
+    }
+
+    #[test]
+    fn replacing_a_regular_file_respects_copy_and_move() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("dest");
+        fs::create_dir(&folder).unwrap();
+        let source = root.path().join("file");
+        let target = folder.join("file");
+        for mode in [TransferMode::Copy, TransferMode::Move] {
+            fs::write(&source, "replacement").unwrap();
+            fs::write(&target, "old content").unwrap();
+            assert_eq!(
+                transfer(&source, &folder, mode, &context(CollisionChoice::Replace)).unwrap(),
+                Some(target.clone())
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
+            assert_eq!(source.exists(), mode == TransferMode::Copy);
+        }
+    }
+
+    #[test]
+    fn cancellation_at_a_conflict_preserves_the_rest_of_a_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("dest");
+        fs::create_dir(&folder).unwrap();
+        let paths: Vec<_> = ["first", "second", "third"]
+            .map(|name| {
+                let path = root.path().join(name);
+                fs::write(&path, name).unwrap();
+                path
+            })
+            .into();
+        fs::write(folder.join("second"), "existing").unwrap();
+        let operation = FileOperation::start("Paste", {
+            let folder = folder.clone();
+            let paths = paths.clone();
+            move |control| {
+                Paste {
+                    folder,
+                    selection: FileSelection { paths, cut: true },
+                    origin: PasteOrigin::Clipboard(3),
+                }
+                .run(control)
+            }
+        });
+        let conflict = operation
+            .conflicts
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(conflict.replace);
+        operation.cancellable.cancel();
+        let result = operation
+            .result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.moved, paths[..1]);
+        assert_eq!(result.remaining, paths[1..]);
+        assert_eq!(result.generation, Some(3));
+        assert_eq!(fs::read_to_string(folder.join("first")).unwrap(), "first");
+        assert_eq!(
+            fs::read_to_string(folder.join("second")).unwrap(),
+            "existing"
+        );
+        assert!(paths[1..].iter().all(|path| path.is_file()));
+        assert!(!folder.join("third").exists());
+    }
+}
