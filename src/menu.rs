@@ -6,6 +6,7 @@ use gtk::{gdk, gdk_pixbuf::Pixbuf, pango, prelude::*};
 use crate::{
     config::Config,
     desktop::{Point, Rect, Screen, Sort},
+    drives::{DriveAction, DriveActions},
     i18n::tr,
     paint::{fill, layout, pixbuf, text},
 };
@@ -31,6 +32,7 @@ pub enum Action {
     Delete,
     Properties,
     Folder,
+    Drive(DriveAction),
     Submenu(Submenu),
     Sort(Sort),
     Hidden,
@@ -51,6 +53,7 @@ impl Action {
             Self::Delete => "edit-delete-symbolic",
             Self::Properties => "document-properties-symbolic",
             Self::Folder => "folder-open-symbolic",
+            Self::Drive(_) => "media-eject-symbolic",
             Self::Submenu(Submenu::Sort) => "view-sort-ascending-symbolic",
             Self::Submenu(Submenu::More) => "view-more-symbolic",
             Self::Sort(_) | Self::Hidden => return None,
@@ -105,6 +108,7 @@ pub struct Options {
     pub clipboard_has_files: bool,
     pub can_cancel_cut: bool,
     pub folder_selected: bool,
+    pub drive_actions: DriveActions,
     pub show_hidden: bool,
     pub keyboard_shortcuts: bool,
     pub scale: u32,
@@ -235,6 +239,13 @@ impl Menu {
             }
 
             items.push(Item::new("Move to Trash", Action::Trash).separate());
+        }
+
+        if options.drive_actions.unmount {
+            items.push(Item::new("Unmount", Action::Drive(DriveAction::Unmount)).separate());
+        }
+        if options.drive_actions.eject {
+            items.push(Item::new("Eject", Action::Drive(DriveAction::Eject)));
         }
 
         items.extend([
@@ -575,6 +586,7 @@ mod tests {
                         can_open_with: clicked_item && !folder_selected,
                         selected,
                         folder_selected,
+                        drive_actions: DriveActions::default(),
                         can_cancel_cut,
                         local: true,
                         clipboard_has_files: true,
@@ -629,6 +641,50 @@ mod tests {
     }
 
     #[test]
+    fn drive_menu_offers_only_supported_drive_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load(Some(dir.path().join("config.toml")), None, None);
+        let screen = Screen {
+            id: 0,
+            name: "test".into(),
+            rect: Rect {
+                at: [0, 0],
+                size: [1000, 800],
+            },
+        };
+        for (unmount, eject) in [(false, false), (true, false), (false, true), (true, true)] {
+            let menu = Menu::new(
+                &screen,
+                [10, 10],
+                Options {
+                    clicked_item: true,
+                    can_open_with: false,
+                    selected: 1,
+                    local: false,
+                    clipboard_has_files: false,
+                    can_cancel_cut: false,
+                    folder_selected: false,
+                    drive_actions: DriveActions { unmount, eject },
+                    show_hidden: false,
+                    keyboard_shortcuts: false,
+                    scale: 120,
+                },
+                &config,
+            );
+            let actions = || menu.main.rows.iter().map(|row| row.item.action);
+            assert_eq!(
+                actions().any(|action| matches!(action, Action::Drive(DriveAction::Unmount))),
+                unmount
+            );
+            assert_eq!(
+                actions().any(|action| matches!(action, Action::Drive(DriveAction::Eject))),
+                eject
+            );
+            assert!(!actions().any(|action| matches!(action, Action::Trash | Action::Delete)));
+        }
+    }
+
+    #[test]
     fn hidden_files_is_in_more_and_switches_cleanly_to_sort() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = Config::load(Some(directory.path().join("config.toml")), None, None);
@@ -653,6 +709,7 @@ mod tests {
                 clipboard_has_files: true,
                 can_cancel_cut: false,
                 folder_selected: false,
+                drive_actions: DriveActions::default(),
                 show_hidden: true,
                 keyboard_shortcuts: true,
                 scale: 120,

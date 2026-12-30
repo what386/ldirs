@@ -1,6 +1,6 @@
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     fs, io,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use gio_unix::{MountMonitor, functions::is_system_fs_type};
-use gtk::{glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 
 #[derive(PartialEq, Eq)]
 pub struct Drive {
@@ -17,8 +17,22 @@ pub struct Drive {
     pub readonly: bool,
 }
 
+#[derive(Clone, Copy)]
+pub enum DriveAction {
+    Unmount,
+    Eject,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct DriveActions {
+    pub unmount: bool,
+    pub eject: bool,
+}
+
 pub struct DriveWatch {
     monitor: MountMonitor,
+    volumes: gio::VolumeMonitor,
+    pending: Rc<RefCell<HashSet<PathBuf>>>,
     handler: Option<glib::SignalHandlerId>,
     changed: Rc<Cell<bool>>,
     home: PathBuf,
@@ -34,11 +48,75 @@ impl DriveWatch {
 
         Self {
             monitor,
+            volumes: gio::VolumeMonitor::get(),
+            pending: Rc::default(),
             handler: Some(handler),
             changed,
             home: glib::home_dir(),
             runtime_media: Path::new("/run/media").join(glib::user_name()),
         }
+    }
+
+    fn mount(&self, path: &Path) -> Option<gio::Mount> {
+        self.volumes
+            .mounts()
+            .into_iter()
+            .find(|mount| mount.root().path().as_deref() == Some(path))
+    }
+
+    pub fn actions(&self, path: &Path) -> DriveActions {
+        if self.pending.borrow().contains(path) {
+            return DriveActions::default();
+        }
+        self.mount(path)
+            .map_or_else(DriveActions::default, |mount| DriveActions {
+                unmount: mount.can_unmount(),
+                eject: mount.can_eject(),
+            })
+    }
+
+    pub fn run(
+        &self,
+        path: &Path,
+        action: DriveAction,
+        done: impl FnOnce(Result<(), glib::Error>) + 'static,
+    ) -> bool {
+        let Some(mount) = self.mount(path) else {
+            return false;
+        };
+        let supported = match action {
+            DriveAction::Unmount => mount.can_unmount(),
+            DriveAction::Eject => mount.can_eject(),
+        };
+        if !supported || !self.pending.borrow_mut().insert(path.to_owned()) {
+            return false;
+        }
+
+        let operation = gtk::MountOperation::new(gtk::Window::NONE);
+        let pending = self.pending.clone();
+        let changed = self.changed.clone();
+        let path = path.to_owned();
+        let callback = move |result| {
+            pending.borrow_mut().remove(&path);
+            changed.set(true);
+            done(result);
+        };
+        let flags = gio::MountUnmountFlags::NONE;
+        match action {
+            DriveAction::Unmount => mount.unmount_with_operation(
+                flags,
+                Some(&operation),
+                gio::Cancellable::NONE,
+                callback,
+            ),
+            DriveAction::Eject => mount.eject_with_operation(
+                flags,
+                Some(&operation),
+                gio::Cancellable::NONE,
+                callback,
+            ),
+        }
+        true
     }
 
     pub fn refresh(&self) -> io::Result<Option<Vec<Drive>>> {
