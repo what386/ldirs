@@ -248,6 +248,7 @@ impl Menu {
         if options.drive_actions.unmount {
             items.push(Item::new("Unmount", Action::Drive(DriveAction::Unmount)).separate());
         }
+
         if options.drive_actions.eject {
             items.push(Item::new("Eject", Action::Drive(DriveAction::Eject)));
         }
@@ -607,6 +608,7 @@ mod tests {
                         .any(|row| matches!(row.item.action, Action::NewFile)),
                     !clicked_item
                 );
+
                 assert_eq!(
                     rows.iter()
                         .any(|row| matches!(row.item.action, Action::Paste)),
@@ -661,6 +663,7 @@ mod tests {
                 size: [1000, 800],
             },
         };
+
         for (unmount, eject) in [(false, false), (true, false), (false, true), (true, true)] {
             let menu = Menu::new(
                 &screen,
@@ -680,15 +683,18 @@ mod tests {
                 },
                 &config,
             );
+
             let actions = || menu.main.rows.iter().map(|row| row.item.action);
             assert_eq!(
                 actions().any(|action| matches!(action, Action::Drive(DriveAction::Unmount))),
                 unmount
             );
+
             assert_eq!(
                 actions().any(|action| matches!(action, Action::Drive(DriveAction::Eject))),
                 eject
             );
+
             assert!(!actions().any(|action| matches!(action, Action::Trash | Action::Delete)));
         }
     }

@@ -148,6 +148,7 @@ impl DragPreview {
         } else {
             &self.transparent
         };
+
         buffer.attach(&self.surface);
         self.surface.commit();
     }

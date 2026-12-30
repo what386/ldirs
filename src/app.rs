@@ -291,11 +291,13 @@ impl App {
         let dialog_visible = gtk::Window::list_toplevels()
             .iter()
             .any(|window| window.is_visible());
+
         for output in self.outputs.values_mut() {
             if let Some(layer) = &mut output.layer {
                 layer.update_desktop_keyboard(self.config.layer, dialog_visible);
             }
         }
+
         let now = Instant::now();
         if now >= self.next_check && self.gesture.is_none() && self.file_drag.is_none() {
             self.next_check = now + Duration::from_secs(1);
@@ -371,6 +373,7 @@ impl App {
             {
                 self.keyboard_icon = None;
             }
+
             if self.hover.is_some_and(|id| self.desktop.get(id).is_none()) {
                 self.set_hover(None);
             }
@@ -860,6 +863,7 @@ impl App {
             {
                 preview.show(point.is_none());
             }
+
             drag.desktop_point = point;
             drag.folder = folder;
             self.dirty = true;
@@ -1355,9 +1359,11 @@ impl App {
                             "Operation cancelled. Completed items were kept.".to_owned(),
                         );
                     }
+
                     if result.skipped > 0 {
                         feedback.push(format!("Items skipped: {}", result.skipped));
                     }
+
                     if !feedback.is_empty() {
                         message(title, &feedback.join("\n"));
                     }
@@ -1562,6 +1568,7 @@ impl App {
                         DriveAction::Unmount => "Unmount",
                         DriveAction::Eject => "Eject",
                     };
+
                     let name = icon.name.clone();
                     if !watch.run(&icon.path, action, move |result| {
                         if let Err(error) = result
@@ -1709,6 +1716,7 @@ impl App {
                     .iter()
                     .find(|icon| self.selected.contains(&icon.id))
             });
+
         let next = match current {
             Some(icon) => self.desktop.neighbor(icon, axis, direction),
             None => self
@@ -1724,6 +1732,7 @@ impl App {
                 })
                 .map(|icon| icon.id),
         };
+
         let Some(id) = next else {
             return;
         };
@@ -1736,6 +1745,7 @@ impl App {
             self.selected.clear();
             self.select_icon(id, SelectionModifiers { control, shift });
         }
+
         self.dirty = true;
     }
 
@@ -1955,9 +1965,11 @@ impl App {
                 let mut rect = icon.rect(&self.config);
                 let dragged_position = desktop_drag
                     .and_then(|(origins, delta)| origins.get(&icon.id).map(|&at| add(at, delta)));
+
                 if let Some(at) = dragged_position {
                     rect.at = at;
                 }
+
                 let center = add(rect.at, rect.size.map(|v| v / 2));
                 if screen_for(center, &self.screens).map(|owner| owner.id) != Some(screen.id) {
                     continue;
@@ -1966,6 +1978,7 @@ impl App {
                 let is_target = drop_target == Some(icon.id);
                 let is_dragged = dragged_position.is_some()
                     || drag_origins.is_some_and(|origins| origins.contains_key(&icon.id));
+
                 let state = if is_target || self.selected.contains(&icon.id) {
                     2
                 } else {
@@ -2164,6 +2177,7 @@ impl App {
                                     self.config.selection_bg,
                                 )?;
                             }
+
                             if item.state >= ICON_KEYBOARD_FOCUS_STATE {
                                 paint::keyboard_focus(cr, label.hit([0; 2]))?;
                             }
@@ -2275,6 +2289,7 @@ mod tests {
 
         let created =
             create_item(desktop.path(), "New Folder", |path| fs::create_dir(path)).unwrap();
+
         assert_eq!(created, desktop.path().join("New Folder (3)"));
         assert!(created.is_dir());
         assert_eq!(fs::read_to_string(existing).unwrap(), "existing file");
@@ -2291,6 +2306,7 @@ mod tests {
             fs::File::create_new(path).map(drop)
         })
         .unwrap();
+
         assert_eq!(created, desktop.path().join("New File (3)"));
         assert_eq!(fs::read(created).unwrap(), b"");
         assert_eq!(fs::read_to_string(existing).unwrap(), "existing file");

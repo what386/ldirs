@@ -127,6 +127,7 @@ impl Buffer {
         } else {
             surface.attach(Some(&self.proxy), x, y);
         }
+
         surface.damage_buffer(0, 0, self.size[0], self.size[1]);
     }
 }
@@ -421,6 +422,7 @@ impl LayerSurface {
                 desktop_keyboard_mode(layer, role.version())
             }
         };
+
         role.set_keyboard_interactivity(keyboard_mode);
 
         surface.commit();
@@ -451,6 +453,7 @@ impl LayerSurface {
         } else {
             preferred
         };
+
         if mode != self.keyboard_mode {
             self.keyboard_mode = mode;
             self.role.set_keyboard_interactivity(mode);

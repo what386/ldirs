@@ -127,6 +127,7 @@ impl TransferDialog {
             gtk::DialogFlags::empty(),
             &[("Cancel", gtk::ResponseType::Cancel)],
         );
+
         dialog.set_default_size(360, -1);
         dialog.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
         dialog.set_resizable(false);
@@ -170,6 +171,7 @@ impl TransferDialog {
         } else {
             self.bar.pulse();
         }
+
         self.bar
             .set_text(Some(&format!("{} / {}", progress.index, progress.total)));
     }
@@ -182,12 +184,14 @@ impl TransferDialog {
             gtk::ButtonsType::None,
             "An item with this name already exists.",
         );
+
         dialog.set_secondary_text(Some(&conflict.target.to_string_lossy()));
         dialog.add_button("Cancel Transfer", gtk::ResponseType::Cancel);
         dialog.add_button("Skip", gtk::ResponseType::Reject);
         if conflict.replace {
             dialog.add_button("Replace", gtk::ResponseType::Accept);
         }
+
         let keep_both = dialog.add_button("Keep Both", gtk::ResponseType::Apply);
         dialog.set_default_response(gtk::ResponseType::Apply);
         let reply = std::cell::Cell::new(Some(conflict.reply));
@@ -196,14 +200,17 @@ impl TransferDialog {
             if response == gtk::ResponseType::Cancel {
                 cancellable.cancel();
             }
+
             let choice = match response {
                 gtk::ResponseType::Accept if conflict.replace => CollisionChoice::Replace,
                 gtk::ResponseType::Apply => CollisionChoice::KeepBoth,
                 _ => CollisionChoice::Skip,
             };
+
             if let Some(reply) = reply.take() {
                 let _ = reply.send(choice);
             }
+
             dialog.hide();
         });
         dialog.show_all();
@@ -239,6 +246,7 @@ impl FileOperation {
             cancellable: cancellable.clone(),
             conflicts: conflict_sender,
         };
+
         std::thread::spawn(move || {
             let _ = sender.send(run(&control));
         });
@@ -267,19 +275,23 @@ impl FileOperation {
             let dialog = self
                 .dialog
                 .get_or_insert_with(|| TransferDialog::new(self.title, &self.cancellable));
+
             if let Some(conflict) = conflict {
                 if let Some(question) = self.question.take() {
                     // The question is owned by this operation and is discarded on the GTK thread.
                     unsafe { question.destroy() };
                 }
+
                 self.question = Some(dialog.ask(conflict, &self.cancellable));
             }
+
             if self.last_update.elapsed() >= Duration::from_millis(80) {
                 self.last_update = Instant::now();
                 let progress = self.progress.lock().unwrap().clone();
                 dialog.update(&progress, self.cancellable.is_cancelled());
             }
         }
+
         result
     }
 }
@@ -291,6 +303,7 @@ impl Drop for FileOperation {
             // GTK top-level windows must be destroyed explicitly. These are no longer used.
             unsafe { question.destroy() };
         }
+
         if let Some(dialog) = self.dialog.take() {
             unsafe { dialog.dialog.destroy() };
         }
@@ -325,6 +338,7 @@ impl Paste {
             },
             ..PasteResult::default()
         };
+
         let mode = match (self.selection.cut, self.origin) {
             (false, _) => TransferMode::Copy,
             (true, PasteOrigin::Drop(_)) => TransferMode::DropMove,
@@ -340,6 +354,7 @@ impl Paste {
                     if self.selection.cut {
                         result.moved.push(path);
                     }
+
                     if let Some(drop) = &mut result.dropped {
                         drop.paths.push(destination);
                     }
@@ -360,6 +375,7 @@ impl Paste {
                 }
             }
         }
+
         result
     }
 }
@@ -381,6 +397,7 @@ fn transfer(
     let filename = source
         .file_name()
         .ok_or_else(|| io::Error::other("Missing filename"))?;
+
     let resolved_folder = folder.canonicalize()?;
     let metadata = source.symlink_metadata()?;
     if metadata.is_dir() && resolved_folder.starts_with(source.canonicalize()?) {
@@ -391,6 +408,7 @@ fn transfer(
         let original = source
             .parent()
             .ok_or_else(|| io::Error::other("Missing source folder"))?;
+
         if resolved_folder == original.canonicalize()? {
             return if mode == TransferMode::Move {
                 Ok(Some(folder.join(filename)))
@@ -407,6 +425,7 @@ fn transfer(
             && entry.is_file()
             && (mode == TransferMode::Copy || entry.dev() == metadata.dev())
             && (entry.dev(), entry.ino()) != (metadata.dev(), metadata.ino());
+
         match control.conflict(target.clone(), can_replace)? {
             CollisionChoice::Skip => return Ok(None),
             CollisionChoice::KeepBoth => None,
@@ -423,10 +442,12 @@ fn transfer(
     let staging = (mode == TransferMode::Copy)
         .then(|| tempfile::tempdir_in(&resolved_folder))
         .transpose()?;
+
     let staged = staging.as_ref().map(|dir| dir.path().join("item"));
     if let Some(staged) = &staged {
         copy_item(source, staged, control, true)?;
     }
+
     let item = staged.as_deref().unwrap_or(source);
     if let Some(original) = replace {
         control.check_cancelled()?;
@@ -442,6 +463,7 @@ fn transfer(
         } else {
             copy_name(source, number)
         };
+
         let target = resolved_folder.join(&name);
         match gio::File::for_path(item).move_(
             &gio::File::for_path(&target),
@@ -487,6 +509,7 @@ fn replace_file(source: &Path, target: &Path, original: &fs::Metadata) -> io::Re
             "The destination changed during the transfer",
         ));
     }
+
     fs::rename(source, target)
 }
 
@@ -495,15 +518,18 @@ fn copy_name(source: &Path, number: usize) -> OsString {
         .file_stem()
         .unwrap_or(source.as_os_str())
         .to_os_string();
+
     if number == 1 {
         name.push(" (copy)");
     } else {
         name.push(format!(" (copy {number})"));
     }
+
     if let Some(extension) = source.extension() {
         name.push(".");
         name.push(extension);
     }
+
     name
 }
 
@@ -536,8 +562,10 @@ fn copy_item(
     } else {
         return Err(io::Error::other("Unsupported file type").into());
     }
+
     Ok(())
 }
+
 pub fn remove_paths(
     paths: Vec<PathBuf>,
     permanent: bool,
@@ -550,6 +578,7 @@ pub fn remove_paths(
             result.cancelled = true;
             break;
         }
+
         control.item(&path, index + 1, total);
         let removal = if permanent {
             path.symlink_metadata()
@@ -708,6 +737,7 @@ mod tests {
             .unwrap(),
             None
         );
+
         assert_eq!(fs::read_to_string(&source).unwrap(), "source");
         assert_eq!(fs::read_to_string(&target).unwrap(), "target");
     }
@@ -726,6 +756,7 @@ mod tests {
                 transfer(&source, &folder, mode, &context(CollisionChoice::Replace)).unwrap(),
                 Some(target.clone())
             );
+
             assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
             assert_eq!(source.exists(), mode == TransferMode::Copy);
         }
@@ -743,6 +774,7 @@ mod tests {
                 path
             })
             .into();
+
         fs::write(folder.join("second"), "existing").unwrap();
         let operation = FileOperation::start("Paste", {
             let folder = folder.clone();
@@ -756,16 +788,19 @@ mod tests {
                 .run(control)
             }
         });
+
         let conflict = operation
             .conflicts
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
+
         assert!(conflict.replace);
         operation.cancellable.cancel();
         let result = operation
             .result
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
+
         assert!(result.cancelled);
         assert_eq!(result.moved, paths[..1]);
         assert_eq!(result.remaining, paths[1..]);
@@ -775,6 +810,7 @@ mod tests {
             fs::read_to_string(folder.join("second")).unwrap(),
             "existing"
         );
+
         assert!(paths[1..].iter().all(|path| path.is_file()));
         assert!(!folder.join("third").exists());
     }

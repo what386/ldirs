@@ -68,6 +68,7 @@ impl DriveWatch {
         if self.pending.borrow().contains(path) {
             return DriveActions::default();
         }
+
         self.mount(path)
             .map_or_else(DriveActions::default, |mount| DriveActions {
                 unmount: mount.can_unmount(),
@@ -84,10 +85,12 @@ impl DriveWatch {
         let Some(mount) = self.mount(path) else {
             return false;
         };
+
         let supported = match action {
             DriveAction::Unmount => mount.can_unmount(),
             DriveAction::Eject => mount.can_eject(),
         };
+
         if !supported || !self.pending.borrow_mut().insert(path.to_owned()) {
             return false;
         }
@@ -101,6 +104,7 @@ impl DriveWatch {
             changed.set(true);
             done(result);
         };
+
         let flags = gio::MountUnmountFlags::NONE;
         match action {
             DriveAction::Unmount => mount.unmount_with_operation(
@@ -116,6 +120,7 @@ impl DriveWatch {
                 callback,
             ),
         }
+
         true
     }
 
