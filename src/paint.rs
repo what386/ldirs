@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use cairo::Context;
 use gtk::{gdk::prelude::GdkContextExt, gdk_pixbuf::Pixbuf, gio, pango, prelude::*};
@@ -432,6 +432,56 @@ pub fn icon_tint(image: Option<Pixbuf>, cut: bool) -> Option<Pixbuf> {
     }
 
     Some(image)
+}
+
+type IconImages = (Option<Pixbuf>, Option<Pixbuf>);
+
+struct CachedIcon {
+    revision: u64,
+    normal: IconImages,
+    cut: Option<IconImages>,
+}
+
+#[derive(Default)]
+pub struct IconCache(HashMap<(u64, i32), CachedIcon>);
+
+impl IconCache {
+    pub fn retain(&mut self, visible: &HashMap<u64, IconLabel>) {
+        self.0.retain(|(id, _), _| visible.contains_key(id));
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn images(&mut self, icon: &Icon, config: &Config, scale: i32, cut: bool) -> IconImages {
+        let cached = self.0.entry((icon.id, scale));
+        let load = || CachedIcon {
+            revision: icon.revision,
+            normal: (
+                load_icon(icon, config.icon_size, scale),
+                load_emblem(icon, config, scale),
+            ),
+            cut: None,
+        };
+        let cached = cached.or_insert_with(load);
+        if cached.revision != icon.revision {
+            *cached = load();
+        }
+        if cut {
+            cached
+                .cut
+                .get_or_insert_with(|| {
+                    (
+                        icon_tint(cached.normal.0.clone(), true),
+                        icon_tint(cached.normal.1.clone(), true),
+                    )
+                })
+                .clone()
+        } else {
+            cached.normal.clone()
+        }
+    }
 }
 
 pub struct IconAppearance<'a> {

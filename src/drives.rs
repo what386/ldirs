@@ -164,6 +164,14 @@ fn mount_path(mut field: &[u8]) -> PathBuf {
     OsString::from_vec(path).into()
 }
 
+pub fn contains_mount(root: &Path) -> io::Result<bool> {
+    let table = fs::read("/proc/self/mounts")?;
+    Ok(table
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| byte.is_ascii_whitespace()).nth(1))
+        .any(|target| mount_path(target).starts_with(root)))
+}
+
 fn mounted_drives(table: &[u8], home: &Path, runtime_media: &Path) -> Vec<Drive> {
     let roots = [Path::new("/media"), Path::new("/mnt"), runtime_media, home];
     let mut drives = BTreeMap::new();

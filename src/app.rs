@@ -113,6 +113,8 @@ pub struct App {
     cursor_shape: Option<Shape>,
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub keymap: Option<xkb::State>,
+    repeat_timing: Option<(Duration, Duration)>,
+    repeating_key: Option<(u32, Instant)>,
     pub clipboard: Clipboard,
     pub input_serial: u32,
     transfer: Option<(FileOperation, Option<DropOffer>)>,
@@ -127,6 +129,7 @@ pub struct App {
     pub screens: Vec<Screen>,
     desktop: Desktop,
     icon_labels: HashMap<u64, paint::IconLabel>,
+    icon_cache: paint::IconCache,
     pub rename: Option<Rename>,
     selected: HashSet<u64>,
     selection_anchor: Option<u64>,
@@ -184,6 +187,8 @@ impl App {
             cursor_shape: None,
             keyboard: None,
             keymap: None,
+            repeat_timing: None,
+            repeating_key: None,
             clipboard,
             input_serial: 0,
             transfer: None,
@@ -198,6 +203,7 @@ impl App {
             screens: Vec::new(),
             desktop,
             icon_labels: HashMap::new(),
+            icon_cache: paint::IconCache::default(),
             rename: None,
             selected: HashSet::new(),
             selection_anchor: None,
@@ -291,9 +297,7 @@ impl App {
         }
 
         self.poll_file_operations();
-        let dialog_visible = gtk::Window::list_toplevels()
-            .iter()
-            .any(|window| window.is_visible());
+        let dialog_visible = keyboard_dialog_visible();
 
         for output in self.outputs.values_mut() {
             if let Some(layer) = &mut output.layer {
@@ -302,6 +306,13 @@ impl App {
         }
 
         let now = Instant::now();
+        if let (Some((key, next)), Some((_, interval))) = (self.repeating_key, self.repeat_timing)
+            && now >= next
+        {
+            self.repeating_key = Some((key, now + interval));
+            self.key_pressed(key);
+        }
+
         if now >= self.next_check && self.gesture.is_none() && self.file_drag.is_none() {
             self.next_check = now + Duration::from_secs(1);
             let config_stamp = stamp(&self.config.path);
@@ -397,6 +408,7 @@ impl App {
         self.update_cursor();
         if self.icon_theme_changed.replace(false) {
             self.artwork_revision = self.artwork_revision.wrapping_add(1);
+            self.icon_cache.clear();
             self.dirty = true;
         }
 
@@ -456,6 +468,7 @@ impl App {
             self.set_hover(None);
             self.last_click = None;
             self.icon_labels.clear();
+            self.icon_cache.clear();
             self.save_positions_after_reload = false;
             self.dismiss_menu();
             self.watch_directory();
@@ -486,6 +499,7 @@ impl App {
 
         if appearance_changed || directory_changed || positions_changed {
             self.artwork_revision = self.artwork_revision.wrapping_add(1);
+            self.icon_cache.clear();
         }
 
         if self.config.tooltip_delay != previous.tooltip_delay {
@@ -619,6 +633,7 @@ impl App {
 
     fn measure_labels(&mut self) {
         self.icon_labels = paint::measure_labels(self.desktop.icons.iter(), &self.config).collect();
+        self.icon_cache.retain(&self.icon_labels);
         if let Some(rename) = &mut self.rename {
             if let Some(icon) = self.desktop.get(rename.id) {
                 rename.area =
@@ -769,7 +784,7 @@ impl App {
     }
 
     fn start_file_drag(
-        &self,
+        &mut self,
         id: u64,
         start: Point,
         origins: &HashMap<u64, Point>,
@@ -789,8 +804,7 @@ impl App {
 
         let scale = output.scale().div_ceil(120) as i32;
         let count = paths.len();
-        let icon = paint::load_icon(anchor, self.config.icon_size, scale);
-        let emblem = paint::load_emblem(anchor, &self.config, scale);
+        let (icon, emblem) = self.icon_cache.images(anchor, &self.config, scale, false);
         let preview = DragPreview::new(
             self.globals.as_ref()?,
             queue,
@@ -878,14 +892,13 @@ impl App {
             {
                 preview.show(point.is_none());
             }
-
             drag.desktop_point = point;
             drag.folder = folder;
             self.dirty = true;
         }
     }
 
-    pub fn receive_local_file_drop(&mut self) -> bool {
+    fn receive_local_file_drop(&mut self) -> bool {
         let Some(drag) = self.file_drag.take() else {
             return false;
         };
@@ -1332,6 +1345,10 @@ impl App {
     }
 
     pub fn receive_file_drop(&mut self) {
+        if self.receive_local_file_drop() {
+            return;
+        }
+
         let folder = self
             .can_receive_file_drop()
             .then(|| self.config.desktop.clone());
@@ -1527,18 +1544,20 @@ impl App {
                 }
             }
             Action::Trash => {
-                if !icons.is_empty()
-                    && icons.iter().all(|icon| !icon.drive)
-                    && !self.file_operation_busy()
-                {
-                    let paths = icons.into_iter().map(|icon| icon.path).collect();
+                let paths: Vec<_> = icons
+                    .into_iter()
+                    .filter(|icon| !icon.drive)
+                    .map(|icon| icon.path)
+                    .collect();
+                if !paths.is_empty() && !self.file_operation_busy() {
                     self.start_file_operation("Move to Trash", None, |control| {
                         trash_paths(paths, control)
                     });
                 }
             }
             Action::Delete => {
-                if icons.is_empty() || icons.iter().any(|icon| icon.drive) {
+                let icons: Vec<_> = icons.into_iter().filter(|icon| !icon.drive).collect();
+                if icons.is_empty() {
                     return;
                 }
 
@@ -1677,14 +1696,48 @@ impl App {
         self.dirty |= self.rename.take().is_some();
     }
 
-    pub fn key_pressed(&mut self, key: u32) {
-        if gtk::Window::list_toplevels()
-            .iter()
-            .any(|window| window.is_visible())
-        {
-            return;
-        }
+    pub fn set_repeat_info(&mut self, rate: i32, delay: i32) {
+        self.repeating_key = None;
+        self.repeat_timing = (rate > 0 && delay >= 0).then(|| {
+            (
+                Duration::from_millis(delay as u64),
+                Duration::from_secs_f64(1.0 / f64::from(rate)),
+            )
+        });
+    }
 
+    pub fn key_down(&mut self, key: u32) {
+        let code = (key + 8).into();
+        if let (Some((delay, _)), Some(map)) = (self.repeat_timing, &self.keymap)
+            && map.get_keymap().key_repeats(code)
+            && matches!(
+                map.key_get_one_sym(code),
+                xkb::Keysym::Left
+                    | xkb::Keysym::Right
+                    | xkb::Keysym::Up
+                    | xkb::Keysym::Down
+                    | xkb::Keysym::KP_Left
+                    | xkb::Keysym::KP_Right
+                    | xkb::Keysym::KP_Up
+                    | xkb::Keysym::KP_Down
+            )
+        {
+            self.repeating_key = Some((key, Instant::now() + delay));
+        }
+        self.key_pressed(key);
+    }
+
+    pub fn key_up(&mut self, key: u32) {
+        if self.repeating_key.is_some_and(|(held, _)| held == key) {
+            self.repeating_key = None;
+        }
+    }
+
+    pub fn stop_key_repeat(&mut self) {
+        self.repeating_key = None;
+    }
+
+    fn key_pressed(&mut self, key: u32) {
         let Some(map) = &self.keymap else {
             return;
         };
@@ -2187,14 +2240,12 @@ impl App {
                 let mut images = None;
                 let icon = if let Some(index) = icon_index {
                     let icon = &self.desktop.icons[index];
-                    images = Some(tile.images(item.revision, scale, cut, |integer| {
-                        let icon_image = paint::load_icon(icon, self.config.icon_size, integer);
-                        let emblem = paint::load_emblem(icon, &self.config, integer);
-                        (
-                            paint::icon_tint(icon_image, cut),
-                            paint::icon_tint(emblem, cut),
-                        )
-                    }));
+                    images = Some(self.icon_cache.images(
+                        icon,
+                        &self.config,
+                        scale.div_ceil(120) as i32,
+                        cut,
+                    ));
                     Some(icon)
                 } else {
                     None
@@ -2297,6 +2348,13 @@ fn create_item(
     }
 
     Err(io::Error::other("Could not find a free name."))
+}
+
+fn keyboard_dialog_visible() -> bool {
+    gtk::Window::list_toplevels()
+        .iter()
+        .filter_map(|widget| widget.downcast_ref::<gtk::Window>())
+        .any(|window| window.is_visible() && window.accepts_focus())
 }
 
 fn confirm_run(

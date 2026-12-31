@@ -8,7 +8,6 @@ use std::{
 };
 
 use cairo::{Context, Format, ImageSurface};
-use gtk::gdk_pixbuf::Pixbuf;
 use memmap2::MmapMut;
 use wayland_client::{
     Proxy, QueueHandle,
@@ -114,20 +113,22 @@ impl Buffer {
     }
 
     pub fn attach(&self, surface: &wl_surface::WlSurface) {
-        self.attach_at(surface, [0; 2]);
+        self.attach_buffer(surface, [0; 2]);
     }
 
-    pub fn attach_at(&self, surface: &wl_surface::WlSurface, [x, y]: Point) {
-        self.busy.store(true, Ordering::Relaxed);
+    pub fn attach_drag_icon(&self, surface: &wl_surface::WlSurface, offset: Point) {
         if surface.version() >= 5 {
-            surface.attach(Some(&self.proxy), 0, 0);
-            if [x, y] != [0; 2] {
-                surface.offset(x, y);
-            }
+            // Explicitly clear the previous delta on subsequent drag-icon commits.
+            surface.offset(offset[0], offset[1]);
+            self.attach_buffer(surface, [0; 2]);
         } else {
-            surface.attach(Some(&self.proxy), x, y);
+            self.attach_buffer(surface, offset);
         }
+    }
 
+    fn attach_buffer(&self, surface: &wl_surface::WlSurface, [x, y]: Point) {
+        self.busy.store(true, Ordering::Relaxed);
+        surface.attach(Some(&self.proxy), x, y);
         surface.damage_buffer(0, 0, self.size[0], self.size[1]);
     }
 }
@@ -157,12 +158,6 @@ pub struct SceneTile {
     pub state: usize,
 }
 
-struct CachedImages {
-    key: (u64, u32, bool),
-    icon: Option<Pixbuf>,
-    emblem: Option<Pixbuf>,
-}
-
 pub struct Tile {
     pub surface: wl_surface::WlSurface,
     pub sub: wl_subsurface::WlSubsurface,
@@ -171,7 +166,6 @@ pub struct Tile {
     size: Point,
     painted: Option<(u64, usize, u32, Point)>,
     slots: [Option<Buffer>; 2],
-    images: Option<CachedImages>,
 }
 
 pub struct Globals {
@@ -221,31 +215,7 @@ impl Tile {
             size: [0; 2],
             painted: None,
             slots: [None, None],
-            images: None,
         }
-    }
-
-    pub fn images(
-        &mut self,
-        revision: u64,
-        scale: u32,
-        cut: bool,
-        load: impl FnOnce(i32) -> (Option<Pixbuf>, Option<Pixbuf>),
-    ) -> (Option<Pixbuf>, Option<Pixbuf>) {
-        let key = (revision, scale, cut);
-        if let Some(images) = &self.images
-            && images.key == key
-        {
-            return (images.icon.clone(), images.emblem.clone());
-        }
-
-        let (icon, emblem) = load(scale.div_ceil(120) as i32);
-        self.images = Some(CachedImages {
-            key,
-            icon: icon.clone(),
-            emblem: emblem.clone(),
-        });
-        (icon, emblem)
     }
 
     pub fn update(

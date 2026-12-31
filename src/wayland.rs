@@ -185,6 +185,7 @@ impl App {
         }
 
         self.keymap = None;
+        self.set_repeat_info(0, 0);
         self.keyboard_focused = false;
         self.dirty = true;
     }
@@ -556,6 +557,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 };
 
                 state.keymap = keymap.ok().flatten().map(|keymap| xkb::State::new(&keymap));
+                state.stop_key_repeat();
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -575,6 +577,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.keyboard_focused = false;
+                state.stop_key_repeat();
                 if let Some(keymap) = &mut state.keymap {
                     keymap.update_mask(0, 0, 0, 0, 0, 0);
                 }
@@ -588,8 +591,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 ..
             } => {
                 state.input_serial = serial;
-                state.key_pressed(key);
+                state.key_down(key);
             }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Released),
+                ..
+            } => state.key_up(key),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.set_repeat_info(rate, delay),
             _ => {}
         }
     }

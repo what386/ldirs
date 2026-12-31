@@ -127,7 +127,8 @@ impl DragPreview {
     ) -> Result<Self, Failure> {
         let buffer = Buffer::new(&globals.shm, queue, size.map(|dimension| dimension * scale))?;
         buffer.render(size, draw)?;
-        let transparent = Buffer::new(&globals.shm, queue, [scale; 2])?;
+        // Keep the drag surface geometry stable when the desktop draws its own preview.
+        let transparent = Buffer::new(&globals.shm, queue, buffer.size)?;
         let surface = globals.compositor.create_surface(queue, ());
         surface.set_buffer_scale(scale);
         Ok(Self {
@@ -138,7 +139,7 @@ impl DragPreview {
     }
 
     pub fn start(&self, offset: Point) {
-        self.buffer.attach_at(&self.surface, offset);
+        self.buffer.attach_drag_icon(&self.surface, offset);
         self.surface.commit();
     }
 
@@ -148,8 +149,7 @@ impl DragPreview {
         } else {
             &self.transparent
         };
-
-        buffer.attach(&self.surface);
+        buffer.attach_drag_icon(&self.surface, [0; 2]);
         self.surface.commit();
     }
 }

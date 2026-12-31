@@ -718,9 +718,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                 state.update_file_drag_target(None);
             }
             wl_data_device::Event::Drop if current => {
-                if !state.receive_local_file_drop() {
-                    state.receive_file_drop();
-                }
+                state.receive_file_drop();
             }
             _ => {}
         }

@@ -297,6 +297,7 @@ pub enum Sort {
 
 pub struct Desktop {
     pub icons: Vec<Icon>,
+    overflow: Vec<Icon>,
     pub drives: Vec<Drive>,
     positions: BTreeMap<String, Position>,
     hidden: Option<bool>,
@@ -362,6 +363,7 @@ impl Desktop {
 
         Self {
             icons: Vec::new(),
+            overflow: Vec::new(),
             drives: Vec::new(),
             positions,
             hidden,
@@ -392,7 +394,12 @@ impl Desktop {
         let mut old: HashMap<_, _> = self
             .icons
             .drain(..)
-            .map(|icon| (icon.path.clone(), icon))
+            .map(|icon| (icon.path.clone(), (icon, true)))
+            .chain(
+                self.overflow
+                    .drain(..)
+                    .map(|icon| (icon.path.clone(), (icon, false))),
+            )
             .collect();
 
         let mut paths: Vec<_> = fs::read_dir(&config.desktop)
@@ -413,13 +420,19 @@ impl Desktop {
             .filter_map(Icon::file)
             .collect();
         self.icons.extend(self.drives.iter().map(Icon::mounted));
+        if !reflow {
+            self.icons.sort_by_key(|icon| {
+                !old.get(&icon.path)
+                    .is_some_and(|(_, was_visible)| *was_visible)
+            });
+        }
 
         let mut ordered = Vec::new();
         let mut pending = Vec::new();
         let size = config.tile_size();
         for mut icon in self.icons.drain(..) {
             let previous = old.remove(&icon.path);
-            if let Some(previous) = &previous {
+            if let Some((previous, _)) = &previous {
                 icon.id = previous.id;
                 let new = (
                     &icon.name,
@@ -452,9 +465,16 @@ impl Desktop {
                 .get(&path_key(&icon.path))
                 .map(|pos| pos.resolve(screens, config));
 
-            let candidate = previous.filter(|_| !reflow).map(|icon| icon.at).or(saved);
+            let candidate = previous
+                .filter(|(_, was_visible)| !reflow && *was_visible)
+                .map(|(icon, _)| icon.at)
+                .or(saved);
             if let Some(at) = candidate
                 && screens.iter().any(|s| s.rect.clamp(at, size) == at)
+                && (config.placement == Placement::Free
+                    || !ordered
+                        .iter()
+                        .any(|other: &Icon| other.rect(config).intersects(Rect { at, size })))
             {
                 icon.at = at;
                 ordered.push(icon);
@@ -464,11 +484,14 @@ impl Desktop {
         }
 
         let slots = slots(screens, config);
-        place_pending(&mut ordered, pending, &slots, config);
+        self.overflow = place_pending(&mut ordered, pending, &slots, config);
         self.icons = ordered;
     }
 
     pub fn sort(&mut self, order: Sort, config: &Config, screens: &[Screen]) {
+        if order != Sort::Grid {
+            self.icons.append(&mut self.overflow);
+        }
         self.icons.sort_by(|a, b| {
             match order {
                 Sort::Name => std::cmp::Ordering::Equal,
@@ -480,8 +503,9 @@ impl Desktop {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
         });
-        let pending = std::mem::take(&mut self.icons);
-        place_pending(&mut self.icons, pending, &slots(screens, config), config);
+        let mut pending = std::mem::take(&mut self.icons);
+        pending.append(&mut self.overflow);
+        self.overflow = place_pending(&mut self.icons, pending, &slots(screens, config), config);
     }
 
     pub fn get(&self, id: u64) -> Option<&Icon> {
@@ -863,10 +887,17 @@ fn slots(screens: &[Screen], config: &Config) -> Vec<Point> {
     }
 
     points.extend(overflow);
+    let mut seen = HashSet::new();
+    points.retain(|point| seen.insert(*point));
     points
 }
 
-fn place_pending(ordered: &mut Vec<Icon>, pending: Vec<Icon>, slots: &[Point], config: &Config) {
+fn place_pending(
+    ordered: &mut Vec<Icon>,
+    pending: Vec<Icon>,
+    slots: &[Point],
+    config: &Config,
+) -> Vec<Icon> {
     let size = config.tile_size();
     let mut free = slots
         .iter()
@@ -879,13 +910,12 @@ fn place_pending(ordered: &mut Vec<Icon>, pending: Vec<Icon>, slots: &[Point], c
         .collect::<Vec<_>>()
         .into_iter();
 
-    for mut icon in pending {
-        icon.at = free
-            .next()
-            .or_else(|| slots.last().copied())
-            .unwrap_or_default();
+    let mut pending = pending.into_iter();
+    for (at, mut icon) in free.by_ref().zip(pending.by_ref()) {
+        icon.at = at;
         ordered.push(icon);
     }
+    pending.collect()
 }
 
 #[cfg(test)]
@@ -1093,6 +1123,36 @@ mod tests {
         );
 
         assert_eq!(visited.get(), 4096);
+    }
+
+    #[test]
+    fn a_full_grid_keeps_overflow_out_of_selection_until_a_slot_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("desktop");
+        fs::create_dir(&folder).unwrap();
+        let config = Config::load(
+            Some(dir.path().join("missing.toml")),
+            Some(folder.clone()),
+            Some(dir.path().join("positions.json")),
+        );
+        let mut small = screen();
+        small.rect.size = config.tile_size();
+        let mut desktop = Desktop::new(&config);
+
+        for name in ["first", "second", "third"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        desktop.reload(&config, std::slice::from_ref(&small), false);
+        assert_eq!(desktop.icons.len(), 1);
+        assert_eq!(desktop.icons[0].path, folder.join("first"));
+        let hidden = desktop.overflow[0].id;
+        assert!(desktop.get(hidden).is_none());
+
+        fs::remove_file(folder.join("first")).unwrap();
+        desktop.reload(&config, std::slice::from_ref(&small), false);
+        assert_eq!(desktop.icons.len(), 1);
+        assert_eq!(desktop.get(hidden).unwrap().path, folder.join("second"));
+        assert_eq!(desktop.overflow.len(), 1);
     }
 
     #[test]
