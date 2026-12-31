@@ -1,6 +1,16 @@
 # Changelog — Untitled
 
-*Generated on 2026-12-30*
+*Generated on 2026-12-31*
+
+## 1.1.1 — 2026-12-31
+
+### Changes
+
+- fix: executable confirmation
+- fix: data loss with failed copies
+- fix: transfer jank
+- fix: cross-device moves
+
 
 ## 1.1.0 — 2026-12-30
 
