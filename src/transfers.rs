@@ -1,7 +1,13 @@
 use std::{
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -101,7 +107,10 @@ impl TransferContext {
         loop {
             self.check_cancelled()?;
             match choice.recv_timeout(Duration::from_millis(100)) {
-                Ok(choice) => return Ok(choice),
+                Ok(choice) => {
+                    self.check_cancelled()?;
+                    return Ok(choice);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(CollisionChoice::Skip),
             }
@@ -438,20 +447,18 @@ fn transfer(
         None
     };
 
-    // Stage copies until complete so a cancellation never publishes a partial copy.
-    let staging = (mode == TransferMode::Copy)
-        .then(|| tempfile::tempdir_in(&resolved_folder))
-        .transpose()?;
-
-    let staged = staging.as_ref().map(|dir| dir.path().join("item"));
-    if let Some(staged) = &staged {
-        copy_item(source, staged, control, true)?;
-    }
-
-    let item = staged.as_deref().unwrap_or(source);
+    let mut staging = if mode == TransferMode::Copy {
+        Some(stage_copy(source, &resolved_folder, control, false)?)
+    } else {
+        None
+    };
     if let Some(original) = replace {
         control.check_cancelled()?;
-        replace_file(item, &target, original)?;
+        if let Some((_, staged)) = &staging {
+            replace_file(staged, &target, original)?;
+        } else {
+            replace_file(source, &target, original)?;
+        }
         return Ok(Some(folder.join(filename)));
     }
 
@@ -465,19 +472,33 @@ fn transfer(
         };
 
         let target = resolved_folder.join(&name);
-        match gio::File::for_path(item).move_(
-            &gio::File::for_path(&target),
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-            Some(&control.cancellable),
-            staged
-                .is_none()
-                .then_some(&mut |done, total| control.bytes(done, total)),
-        ) {
-            Ok(()) => return Ok(Some(folder.join(name))),
-            Err(error)
-                if error.matches(gio::IOErrorEnum::Exists)
-                    || error.matches(gio::IOErrorEnum::WouldMerge) =>
-            {
+        let item = staging.as_ref().map_or(source, |(_, staged)| staged);
+        if mode != TransferMode::Copy && staging.is_some() {
+            check_unchanged(source, &metadata)?;
+        }
+        let mut published = rename_without_replacing(item, &target);
+        if published
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::CrossesDevices)
+            && staging.is_none()
+            && (metadata.is_file() || metadata.is_symlink())
+        {
+            let (directory, staged) = stage_copy(source, &resolved_folder, control, true)?;
+            check_unchanged(source, &metadata)?;
+            control.check_cancelled()?;
+            published = rename_without_replacing(&staged, &target);
+            staging = Some((directory, staged));
+        }
+
+        match published {
+            Ok(()) => {
+                if mode != TransferMode::Copy && staging.is_some() {
+                    check_unchanged(source, &metadata)?;
+                    fs::remove_file(source)?;
+                }
+                return Ok(Some(folder.join(name)));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if number == 0 && matches!(control.conflict(target, false)?, CollisionChoice::Skip)
                 {
                     return Ok(None);
@@ -488,6 +509,42 @@ fn transfer(
     }
 
     Err(io::Error::other("Could not find a free filename").into())
+}
+
+fn stage_copy(
+    source: &Path,
+    folder: &Path,
+    control: &TransferContext,
+    moving: bool,
+) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+    let staging = tempfile::tempdir_in(folder)?;
+    let staged = staging.path().join("item");
+    let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+    if moving {
+        flags |= gio::FileCopyFlags::ALL_METADATA;
+    }
+    copy_item(source, &staged, control, true, flags)?;
+    Ok((staging, staged))
+}
+
+fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // Both names are null-terminated and stay live for the syscall.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn replace_file(source: &Path, target: &Path, original: &fs::Metadata) -> io::Result<()> {
@@ -538,6 +595,7 @@ fn copy_item(
     target: &Path,
     control: &TransferContext,
     show_bytes: bool,
+    flags: gio::FileCopyFlags,
 ) -> Result<(), Box<dyn std::error::Error>> {
     control.check_cancelled()?;
     let kind = source.symlink_metadata()?.file_type();
@@ -550,12 +608,13 @@ fn copy_item(
                 &target.join(child.file_name()),
                 control,
                 false,
+                flags,
             )?;
         }
     } else if kind.is_file() || kind.is_symlink() {
         gio::File::for_path(source).copy(
             &gio::File::for_path(target),
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            flags,
             Some(&control.cancellable),
             show_bytes.then_some(&mut |done, total| control.bytes(done, total)),
         )?;
@@ -566,30 +625,113 @@ fn copy_item(
     Ok(())
 }
 
-pub fn remove_paths(
-    paths: Vec<PathBuf>,
-    permanent: bool,
+pub struct DeleteTarget {
+    path: PathBuf,
+    original: fs::File,
+}
+
+impl DeleteTarget {
+    pub fn capture(path: PathBuf) -> io::Result<Self> {
+        // Hold the selected inode open so its identity stays unique while queued.
+        let original = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+        Ok(Self { path, original })
+    }
+}
+
+fn same_entry(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    (first.dev(), first.ino()) == (second.dev(), second.ino())
+}
+
+fn check_unchanged(path: &Path, original: &fs::Metadata) -> io::Result<()> {
+    let current = path.symlink_metadata()?;
+    if !same_entry(original, &current)
+        || (current.ctime(), current.ctime_nsec()) != (original.ctime(), original.ctime_nsec())
+    {
+        return Err(io::Error::other(
+            "The item changed before it could be removed",
+        ));
+    }
+    Ok(())
+}
+
+fn delete_item(
+    path: &Path,
+    original: &fs::Metadata,
+    control: &TransferContext,
+) -> Result<(), Box<dyn std::error::Error>> {
+    control.check_cancelled()?;
+    if !same_entry(original, &path.symlink_metadata()?) {
+        return Err(io::Error::other("The item changed before it could be removed").into());
+    }
+    if original.is_dir() {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        if !same_entry(original, &directory.metadata()?) {
+            return Err(
+                io::Error::other("The directory changed before it could be removed").into(),
+            );
+        }
+
+        // Anchor child lookups to the open directory, even if its name is replaced.
+        let children = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        for child in fs::read_dir(children)? {
+            control.check_cancelled()?;
+            let child = child?.path();
+            delete_item(&child, &child.symlink_metadata()?, control)?;
+        }
+
+        control.check_cancelled()?;
+        if !same_entry(original, &path.symlink_metadata()?) {
+            return Err(
+                io::Error::other("The directory changed before it could be removed").into(),
+            );
+        }
+        fs::remove_dir(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn delete_paths(targets: Vec<DeleteTarget>, control: &TransferContext) -> PasteResult {
+    remove_paths(
+        targets
+            .into_iter()
+            .map(|target| (target.path, Some(target.original))),
+        control,
+    )
+}
+
+pub fn trash_paths(paths: Vec<PathBuf>, control: &TransferContext) -> PasteResult {
+    remove_paths(paths.into_iter().map(|path| (path, None)), control)
+}
+
+fn remove_paths(
+    paths: impl ExactSizeIterator<Item = (PathBuf, Option<fs::File>)>,
     control: &TransferContext,
 ) -> PasteResult {
     let mut result = PasteResult::default();
     let total = paths.len();
-    for (index, path) in paths.into_iter().enumerate() {
+    for (index, (path, original)) in paths.enumerate() {
         if control.cancellable.is_cancelled() {
             result.cancelled = true;
             break;
         }
 
         control.item(&path, index + 1, total);
-        let removal = if permanent {
-            path.symlink_metadata()
-                .and_then(|meta| {
-                    if meta.is_dir() {
-                        fs::remove_dir_all(&path)
-                    } else {
-                        fs::remove_file(&path)
-                    }
-                })
+        let removal = if let Some(original) = original {
+            original
+                .metadata()
                 .map_err(|error| error.to_string())
+                .and_then(|metadata| {
+                    delete_item(&path, &metadata, control).map_err(|error| error.to_string())
+                })
         } else {
             gio::File::for_path(&path)
                 .trash(Some(&control.cancellable))
@@ -626,6 +768,113 @@ mod tests {
             cancellable: gio::Cancellable::new(),
             conflicts: sender,
         }
+    }
+
+    #[test]
+    fn a_queued_delete_leaves_a_replacement_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("destination");
+        fs::create_dir(&folder).unwrap();
+        let target = folder.join("file");
+        let source = root.path().join("file");
+        fs::write(&target, "original").unwrap();
+        fs::write(&source, "replacement").unwrap();
+        let confirmed = DeleteTarget::capture(target.clone()).unwrap();
+
+        let control = context(CollisionChoice::Replace);
+        transfer(&source, &folder, TransferMode::Copy, &control).unwrap();
+        let result = delete_paths(vec![confirmed], &control);
+
+        assert!(result.moved.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(fs::read_to_string(target).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn permanent_delete_walks_folders_without_following_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir_all(folder.join("child")).unwrap();
+        fs::write(folder.join("child/file"), "delete").unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file"), "keep").unwrap();
+        symlink(&outside, folder.join("link")).unwrap();
+
+        let result = delete_paths(
+            vec![DeleteTarget::capture(folder.clone()).unwrap()],
+            &context(CollisionChoice::Skip),
+        );
+
+        assert!(result.errors.is_empty());
+        assert!(!folder.exists());
+        assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn cancelling_a_cross_filesystem_move_keeps_the_source_and_hides_the_partial_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().metadata().unwrap().dev();
+        let Some(destination) = ["/dev/shm", "."].into_iter().find_map(|path| {
+            let path = Path::new(path);
+            let distinct_device = path.metadata().is_ok_and(|meta| meta.dev() != device);
+            distinct_device
+                .then(|| tempfile::tempdir_in(path).ok())
+                .flatten()
+        }) else {
+            eprintln!("Skipping cross-filesystem move test without a second writable filesystem");
+            return;
+        };
+
+        let source = root.path().join("file");
+        let contents = vec![42; 64 * 1024];
+        fs::write(&source, &contents).unwrap();
+        let result = std::thread::scope(|thread| {
+            let control = context(CollisionChoice::Skip);
+            let progress = control.progress.clone();
+            let cancellable = control.cancellable.clone();
+            // Block the copy at its progress callback until cancellation is requested.
+            let lock = progress.lock().unwrap();
+            let source = &source;
+            let destination = destination.path();
+            let worker = thread.spawn(move || {
+                transfer(source, destination, TransferMode::Move, &control)
+                    .map_err(|error| error.to_string())
+            });
+            let copy_started = || {
+                fs::read_dir(destination).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.is_file() || path.join("item").is_file()
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !copy_started() && !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let started = copy_started();
+            let published = destination.join("file").exists();
+            cancellable.cancel();
+            drop(lock);
+            let result = worker.join().unwrap();
+            assert!(started, "Copy did not start: {result:?}");
+            assert!(!published);
+            result
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source).unwrap(), contents);
+        assert!(fs::read_dir(destination.path()).unwrap().next().is_none());
+
+        let target = transfer(
+            &source,
+            destination.path(),
+            TransferMode::Move,
+            &context(CollisionChoice::Skip),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(target).unwrap(), contents);
     }
 
     #[test]
