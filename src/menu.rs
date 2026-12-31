@@ -702,11 +702,13 @@ mod tests {
                 .iter()
                 .find(|row| matches!(row.item.action, Action::Submenu(Submenu::More)))
                 .unwrap();
+
             let [x, y] = menu.main.rect.at;
             assert!(menu.motion([x + 40, y + more.top + 2]));
             let (_, Some((Submenu::More, more))) = menu.panels() else {
                 panic!("Missing More submenu");
             };
+
             assert!(
                 !more
                     .rows

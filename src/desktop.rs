@@ -264,6 +264,7 @@ impl Executable {
         let current = self.path.metadata()?;
         let fingerprint =
             |meta: &fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+
         if fingerprint(&current) != fingerprint(&self.original) {
             return Err(io::Error::other(
                 "The program changed before it could be run",
@@ -274,6 +275,7 @@ impl Executable {
             .path
             .parent()
             .ok_or_else(|| io::Error::other("Missing program folder"))?;
+
         spawn_command(Command::new(&self.path).current_dir(folder))
     }
 }
@@ -469,6 +471,7 @@ impl Desktop {
                 .filter(|(_, was_visible)| !reflow && *was_visible)
                 .map(|(icon, _)| icon.at)
                 .or(saved);
+
             if let Some(at) = candidate
                 && screens.iter().any(|s| s.rect.clamp(at, size) == at)
                 && (config.placement == Placement::Free
@@ -492,6 +495,7 @@ impl Desktop {
         if order != Sort::Grid {
             self.icons.append(&mut self.overflow);
         }
+
         self.icons.sort_by(|a, b| {
             match order {
                 Sort::Name => std::cmp::Ordering::Equal,
@@ -915,6 +919,7 @@ fn place_pending(
         icon.at = at;
         ordered.push(icon);
     }
+
     pending.collect()
 }
 
@@ -1135,6 +1140,7 @@ mod tests {
             Some(folder.clone()),
             Some(dir.path().join("positions.json")),
         );
+
         let mut small = screen();
         small.rect.size = config.tile_size();
         let mut desktop = Desktop::new(&config);
@@ -1142,6 +1148,7 @@ mod tests {
         for name in ["first", "second", "third"] {
             fs::write(folder.join(name), name).unwrap();
         }
+
         desktop.reload(&config, std::slice::from_ref(&small), false);
         assert_eq!(desktop.icons.len(), 1);
         assert_eq!(desktop.icons[0].path, folder.join("first"));

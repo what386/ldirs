@@ -149,6 +149,7 @@ impl DragPreview {
         } else {
             &self.transparent
         };
+
         buffer.attach_drag_icon(&self.surface, [0; 2]);
         self.surface.commit();
     }

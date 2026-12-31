@@ -892,6 +892,7 @@ impl App {
             {
                 preview.show(point.is_none());
             }
+
             drag.desktop_point = point;
             drag.folder = folder;
             self.dirty = true;
@@ -1403,6 +1404,7 @@ impl App {
                     {
                         offer.finish();
                     }
+
                     self.transfer = None;
                     for path in &result.moved {
                         if path.parent() == Some(self.config.desktop.as_path()) {
@@ -1549,6 +1551,7 @@ impl App {
                     .filter(|icon| !icon.drive)
                     .map(|icon| icon.path)
                     .collect();
+
                 if !paths.is_empty() && !self.file_operation_busy() {
                     self.start_file_operation("Move to Trash", None, |control| {
                         trash_paths(paths, control)
@@ -1579,6 +1582,7 @@ impl App {
                         return;
                     }
                 };
+
                 let dialog = gtk::MessageDialog::new(
                     gtk::Window::NONE,
                     gtk::DialogFlags::empty(),
@@ -1724,6 +1728,7 @@ impl App {
         {
             self.repeating_key = Some((key, Instant::now() + delay));
         }
+
         self.key_pressed(key);
     }
 
@@ -2370,6 +2375,7 @@ fn confirm_run(
         gtk::ButtonsType::None,
         prompt,
     );
+
     dialog.set_secondary_text(Some(&format!(
         "{}\n\nThis file can run commands on your computer. Only run files you trust.",
         path.display()
@@ -2388,12 +2394,14 @@ fn confirm_run(
         {
             message("Open", &format!("{}: {error}", path.display()));
         }
+
         dialog.close();
     });
     dialog.show_all();
     if let Some(cancel) = dialog.widget_for_response(gtk::ResponseType::Cancel) {
         cancel.grab_focus();
     }
+
     dialog.present();
 }
 

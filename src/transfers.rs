@@ -149,6 +149,7 @@ impl TransferDialog {
             cancel.set_can_focus(false);
             cancel.set_can_default(false);
         }
+
         let area = dialog.content_area();
         area.set_border_width(16);
         area.set_spacing(8);
@@ -426,6 +427,7 @@ fn transfer(
     let original = source
         .parent()
         .ok_or_else(|| io::Error::other("Missing source folder"))?;
+
     let same_folder = resolved_folder == original.canonicalize()?;
     if same_folder && mode != TransferMode::Copy {
         return if mode == TransferMode::Move {
@@ -462,6 +464,7 @@ fn transfer(
     } else {
         None
     };
+
     if let Some(original) = replace {
         control.check_cancelled()?;
         if let Some(staged) = &staging {
@@ -469,6 +472,7 @@ fn transfer(
         } else {
             replace_file(source, &target, original)?;
         }
+
         return Ok(Some(folder.join(filename)));
     }
 
@@ -485,9 +489,11 @@ fn transfer(
         if let Some(staged) = &staging {
             staged.check_sources(control)?;
         }
+
         let item = staging
             .as_ref()
             .map_or(source, |staged| staged.item.as_path());
+
         let mut published = rename_without_replacing(item, &target);
         if published
             .as_ref()
@@ -506,6 +512,7 @@ fn transfer(
                 if let Some(staged) = staging {
                     staged.remove_sources()?;
                 }
+
                 return Ok(Some(folder.join(name)));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -533,6 +540,7 @@ impl StagedCopy {
             control.check_cancelled()?;
             check_unchanged(path, original)?;
         }
+
         control.check_cancelled()?;
         Ok(())
     }
@@ -551,6 +559,7 @@ impl StagedCopy {
                     "The item changed before it could be removed",
                 ));
             }
+
             if original.is_dir() {
                 fs::remove_dir(path)?;
             } else {
@@ -558,9 +567,11 @@ impl StagedCopy {
                 if unlinked.insert((original.dev(), original.ino())) {
                     check_unchanged(path, original)?;
                 }
+
                 fs::remove_file(path)?;
             }
         }
+
         Ok(())
     }
 }
@@ -573,6 +584,7 @@ impl Drop for StagedCopy {
             {
                 let _ =
                     fs::set_permissions(path, fs::Permissions::from_mode(metadata.mode() | 0o700));
+
                 if let Ok(entries) = fs::read_dir(path) {
                     for entry in entries.flatten() {
                         allow_cleanup(&entry.path());
@@ -597,6 +609,7 @@ fn stage_copy(
         _directory: directory,
         sources: Vec::new(),
     };
+
     let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
     let device = if moving {
         let metadata = source.symlink_metadata()?;
@@ -605,11 +618,13 @@ fn stage_copy(
                 io::Error::other("A folder containing a mount point cannot be moved").into(),
             );
         }
+
         flags |= gio::FileCopyFlags::ALL_METADATA;
         Some(metadata.dev())
     } else {
         None
     };
+
     copy_item(
         source,
         &staging.item,
@@ -634,6 +649,7 @@ fn rename_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
+
     if result == 0 {
         Ok(())
     } else {
@@ -673,6 +689,7 @@ fn copy_name(filename: &Path, number: usize, directory: bool) -> OsString {
             filename.extension(),
         )
     };
+
     let mut name = stem.to_os_string();
 
     if number == 1 {
@@ -706,6 +723,7 @@ fn copy_item(
         )
         .into());
     }
+
     if kind.is_dir() {
         fs::create_dir(target)?;
         for child in fs::read_dir(source)? {
@@ -719,6 +737,7 @@ fn copy_item(
                 sources,
             )?;
         }
+
         if device.is_some() {
             copy_attributes(source, target, flags, control)?;
         }
@@ -727,13 +746,16 @@ fn copy_item(
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(source)?;
+
         if !same_entry(&metadata, &input.metadata()?) {
             return Err(io::Error::other("The source changed during the transfer").into());
         }
+
         let mut output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(target)?;
+
         let total = metadata.len() as i64;
         copy_contents(&mut input, &mut output, &control.cancellable, |done| {
             control.bytes(done, total);
@@ -755,6 +777,7 @@ fn copy_item(
         check_unchanged(source, &metadata)?;
         sources.push((source.to_owned(), metadata));
     }
+
     Ok(())
 }
 
@@ -771,6 +794,7 @@ fn copy_attributes(
     if flags.contains(gio::FileCopyFlags::ALL_METADATA) {
         copy_flags |= gio::FileAttributeInfoFlags::COPY_WHEN_MOVED;
     }
+
     let settable = target.query_settable_attributes(cancellable)?;
     let namespaces = target.query_writable_namespaces(cancellable)?;
     let attributes = settable
@@ -787,11 +811,13 @@ fn copy_attributes(
         )
         .collect::<Vec<_>>()
         .join(",");
+
     let info = source.query_info(
         &attributes,
         gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
         cancellable,
     )?;
+
     target.set_attributes_from_info(
         &info,
         gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
@@ -814,6 +840,7 @@ fn copy_contents(
         if copied == 0 {
             return Ok(());
         }
+
         done += copied as i64;
         progress(done);
     }
@@ -832,6 +859,7 @@ impl DeleteTarget {
             .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+
         Ok(Self { path, original })
     }
 }
@@ -849,6 +877,7 @@ fn check_unchanged(path: &Path, original: &fs::Metadata) -> io::Result<()> {
             "The item changed before it could be removed",
         ));
     }
+
     Ok(())
 }
 
@@ -861,11 +890,13 @@ fn delete_item(
     if !same_entry(original, &path.symlink_metadata()?) {
         return Err(io::Error::other("The item changed before it could be removed").into());
     }
+
     if original.is_dir() {
         let directory = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
+
         if !same_entry(original, &directory.metadata()?) {
             return Err(
                 io::Error::other("The directory changed before it could be removed").into(),
@@ -886,10 +917,12 @@ fn delete_item(
                 io::Error::other("The directory changed before it could be removed").into(),
             );
         }
+
         fs::remove_dir(path)?;
     } else {
         fs::remove_file(path)?;
     }
+
     Ok(())
 }
 
@@ -1038,16 +1071,19 @@ mod tests {
                 transfer(source, destination, TransferMode::Move, &control)
                     .map_err(|error| error.to_string())
             });
+
             let copy_started = || {
                 fs::read_dir(destination).unwrap().any(|entry| {
                     let path = entry.unwrap().path();
                     path.is_file() || path.join("item").is_file()
                 })
             };
+
             let deadline = Instant::now() + Duration::from_secs(5);
             while !copy_started() && !worker.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
+
             let started = copy_started();
             let published = destination.join("file").exists();
             cancellable.cancel();
@@ -1070,6 +1106,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+
         assert!(!source.exists());
         assert_eq!(fs::read(target).unwrap(), contents);
     }
@@ -1081,6 +1118,7 @@ mod tests {
             eprintln!("Skipping cross-filesystem move test without a second writable filesystem");
             return;
         };
+
         let source = root.path().join("Project v1.2");
         fs::create_dir_all(source.join("subfolder")).unwrap();
         fs::write(source.join("subfolder/file"), "contents").unwrap();
@@ -1095,12 +1133,14 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+
         assert!(!source.exists());
         assert_eq!(target.file_name().unwrap(), "Project v1.2 (copy)");
         assert_eq!(
             fs::read_to_string(target.join("subfolder/file")).unwrap(),
             "contents"
         );
+
         assert_eq!(
             fs::read_link(target.join("shortcut")).unwrap(),
             Path::new("subfolder/file")
@@ -1122,6 +1162,7 @@ mod tests {
                 cancellable.cancel();
             }
         });
+
         assert!(result.is_err());
         assert!(reported > 0 && reported < 4 * 1024 * 1024);
         assert_eq!(output.metadata().unwrap().len(), reported as u64);

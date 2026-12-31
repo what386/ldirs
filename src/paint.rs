@@ -464,10 +464,12 @@ impl IconCache {
             ),
             cut: None,
         };
+
         let cached = cached.or_insert_with(load);
         if cached.revision != icon.revision {
             *cached = load();
         }
+
         if cut {
             cached
                 .cut
