@@ -30,16 +30,18 @@ use crate::{
     clipboard::{Clipboard, FileSelection},
     config::Config,
     desktop::{
-        Desktop, DropLocation, DroppedItems, Icon, Point, Rect, Screen, add, open_path, screen_for,
-        sub,
+        Desktop, DropLocation, DroppedItems, Executable, Icon, Point, Rect, Screen, add, open_path,
+        screen_for, sub,
     },
-    drag::DragPreview,
+    drag::{DragPreview, DropOffer},
     drives::{DriveAction, DriveWatch},
     menu::{self, Action, Menu},
     paint,
     rename::Rename,
     surface::{Failure, Globals, LayerSurface, Output, SceneTile, Tile, TileKey},
-    transfers::{FileOperation, Paste, PasteResult, TransferContext, remove_paths},
+    transfers::{
+        DeleteTarget, FileOperation, Paste, PasteResult, TransferContext, delete_paths, trash_paths,
+    },
 };
 
 pub const LEFT: u32 = 0x110;
@@ -48,6 +50,7 @@ const MIDDLE: u32 = 0x112;
 const ICON_CUT_STATE: usize = 6;
 const ICON_DROP_TARGET_STATE: usize = 12;
 const ICON_KEYBOARD_FOCUS_STATE: usize = 24;
+const DELETE_TITLE: &str = "Delete Permanently";
 
 #[derive(Clone, Copy)]
 struct SelectionModifiers {
@@ -112,7 +115,7 @@ pub struct App {
     pub keymap: Option<xkb::State>,
     pub clipboard: Clipboard,
     pub input_serial: u32,
-    transfer: Option<FileOperation>,
+    transfer: Option<(FileOperation, Option<DropOffer>)>,
     pending_drops: Vec<DroppedItems>,
     save_positions_after_reload: bool,
     pub keyboard_focused: bool,
@@ -147,8 +150,8 @@ pub struct App {
     config_stamp: Option<SystemTime>,
     desktop_stamp: Option<SystemTime>,
     next_check: Instant,
-    delete_tx: mpsc::Sender<Vec<PathBuf>>,
-    delete_rx: mpsc::Receiver<Vec<PathBuf>>,
+    delete_tx: mpsc::Sender<Vec<DeleteTarget>>,
+    delete_rx: mpsc::Receiver<Vec<DeleteTarget>>,
 }
 
 fn stamp(path: &Path) -> Option<SystemTime> {
@@ -351,7 +354,8 @@ impl App {
             && self.gesture.is_none()
             && self.file_drag.is_none()
             && !self.screens.is_empty()
-            && !self.clipboard.is_dropping()
+            && !self.clipboard.is_receiving_drop()
+            && !matches!(self.transfer, Some((_, Some(_))))
         {
             self.reload_desktop(false);
             self.reload_files = false;
@@ -841,6 +845,17 @@ impl App {
         }
     }
 
+    pub fn file_drag_drop_performed(&mut self, source: &wl_data_source::WlDataSource) {
+        // A drop outside the desktop can wait on its destination for completion.
+        if self
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.desktop_point.is_none())
+        {
+            self.finish_file_drag(source);
+        }
+    }
+
     fn drop_point(&self, location: DropLocation) -> Option<Point> {
         self.screens
             .iter()
@@ -871,22 +886,21 @@ impl App {
     }
 
     pub fn receive_local_file_drop(&mut self) -> bool {
-        let Some(drag) = &mut self.file_drag else {
+        let Some(drag) = self.file_drag.take() else {
             return false;
         };
 
-        drag.folder = None;
-        let id = drag.id;
-        let start = drag.start;
-        let origins = std::mem::take(&mut drag.origins);
-        if let Some((location, action)) = self.clipboard.take_local_drop() {
-            if let Some(at) = self.drop_point(location) {
-                if !self.drop_icon_group(id, start, &origins, Some(at), action) {
-                    self.clipboard.finish_drop(true);
-                }
-            } else {
-                self.clipboard.finish_drop(false);
-            }
+        if let Some((offer, action)) = self.clipboard.take_local_drop()
+            && let Some(at) = self.drop_point(offer.location)
+        {
+            self.drop_icon_group(
+                drag.id,
+                drag.start,
+                &drag.origins,
+                Some(at),
+                action,
+                Some(offer),
+            );
         }
 
         self.dirty = true;
@@ -900,7 +914,8 @@ impl App {
         origins: &HashMap<u64, Point>,
         at: Option<Point>,
         action: DndAction,
-    ) -> bool {
+        offer: Option<DropOffer>,
+    ) {
         let target = at
             .and_then(|at| self.folder_at(at, origins))
             .and_then(|folder| self.desktop.get(folder))
@@ -923,8 +938,7 @@ impl App {
                 "Copy Into Folder"
             };
 
-            self.start_file_operation(title, |control| paste.run(control));
-            true
+            self.start_file_operation(title, offer, |control| paste.run(control));
         } else {
             if let Some(at) = at {
                 self.desktop.move_group(origins, sub(at, start));
@@ -933,7 +947,9 @@ impl App {
             self.desktop
                 .drop_group(origins, id, &self.config, &self.screens);
             self.desktop.save(&self.config, &self.screens);
-            false
+            if let Some(offer) = offer {
+                offer.finish();
+            }
         }
     }
 
@@ -1096,10 +1112,8 @@ impl App {
                             })
                     }) {
                         self.last_click = None;
-                        if let Some(icon) = self.desktop.get(id)
-                            && let Err(error) = icon.open(&self.config)
-                        {
-                            message("Open", &error.to_string());
+                        if let Some(icon) = self.desktop.get(id) {
+                            self.open_icon(icon);
                         }
                     } else {
                         self.last_click = Some((id, timestamp, start));
@@ -1108,7 +1122,7 @@ impl App {
                 Some(Gesture::Drag {
                     id, start, origins, ..
                 }) => {
-                    self.drop_icon_group(id, start, &origins, self.position, DndAction::Move);
+                    self.drop_icon_group(id, start, &origins, self.position, DndAction::Move, None);
                 }
                 Some(Gesture::Band {
                     end,
@@ -1262,6 +1276,29 @@ impl App {
         self.dirty |= self.menu.take().is_some();
     }
 
+    fn open_icon(&self, icon: &Icon) {
+        if let Some(app) = &icon.launcher {
+            let app = app.clone();
+            confirm_run(
+                &icon.path,
+                "Run this application launcher?",
+                "Run Launcher",
+                move || Ok(app.launch(&[], gio::AppLaunchContext::NONE)?),
+            );
+        } else if !icon.drive
+            && let Some(program) = Executable::for_path(&icon.path)
+        {
+            confirm_run(
+                &icon.path,
+                "Run this executable file?",
+                "Run Program",
+                move || Ok(program.run()?),
+            );
+        } else if let Err(error) = icon.open(&self.config) {
+            message("Open", &format!("{}: {error}", icon.path.display()));
+        }
+    }
+
     fn can_cancel_cut(&self) -> bool {
         self.transfer.is_none() && self.clipboard.has_cut()
     }
@@ -1310,7 +1347,9 @@ impl App {
         }
 
         match self.clipboard.request(folder) {
-            Ok(Some(paste)) => self.start_file_operation("Paste", |control| paste.run(control)),
+            Ok(Some(paste)) => {
+                self.start_file_operation("Paste", None, |control| paste.run(control))
+            }
             Err(error) => message("Paste", &error),
             Ok(None) => {}
         }
@@ -1319,24 +1358,34 @@ impl App {
     fn start_file_operation(
         &mut self,
         title: &'static str,
+        offer: Option<DropOffer>,
         run: impl FnOnce(&TransferContext) -> PasteResult + Send + 'static,
     ) {
-        self.transfer = Some(FileOperation::start(title, run));
+        debug_assert!(self.transfer.is_none());
+        self.transfer = Some((FileOperation::start(title, run), offer));
     }
 
     fn poll_file_operations(&mut self) {
         match self.clipboard.poll() {
-            Some((title, Ok(paste))) => {
-                self.start_file_operation(title, |control| paste.run(control))
+            Some((title, Ok(received))) => {
+                let paste = received.paste;
+                self.start_file_operation(title, received.offer, |control| paste.run(control));
             }
             Some((title, Err(error))) => message(title, &error),
             None => {}
         }
 
-        if let Some(transfer) = &mut self.transfer {
+        if let Some((transfer, offer)) = &mut self.transfer {
             let title = transfer.title;
             match transfer.poll() {
                 Ok(result) => {
+                    if let Some(offer) = offer.take()
+                        && result.errors.is_empty()
+                        && !result.cancelled
+                        && result.skipped == 0
+                    {
+                        offer.finish();
+                    }
                     self.transfer = None;
                     for path in &result.moved {
                         if path.parent() == Some(self.config.desktop.as_path()) {
@@ -1346,9 +1395,6 @@ impl App {
                     }
 
                     self.clipboard.finish(&result, self.input_serial);
-                    self.clipboard.finish_drop(
-                        result.errors.is_empty() && !result.cancelled && result.skipped == 0,
-                    );
                     self.pending_drops.extend(result.dropped);
                     self.reload_files = true;
                     self.dirty = true;
@@ -1356,7 +1402,12 @@ impl App {
                     if result.cancelled {
                         feedback.insert(
                             0,
-                            "Operation cancelled. Completed items were kept.".to_owned(),
+                            if title == DELETE_TITLE {
+                                "Deletion cancelled. Some items may already have been permanently deleted."
+                            } else {
+                                "Operation cancelled. Completed items were kept."
+                            }
+                            .to_owned(),
                         );
                     }
 
@@ -1370,7 +1421,6 @@ impl App {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.transfer = None;
-                    self.clipboard.finish_drop(false);
                     message(title, "The file operation ended unexpectedly.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1380,9 +1430,7 @@ impl App {
         if !self.file_operation_busy()
             && let Ok(paths) = self.delete_rx.try_recv()
         {
-            self.start_file_operation("Delete Permanently", |control| {
-                remove_paths(paths, true, control)
-            });
+            self.start_file_operation(DELETE_TITLE, None, |control| delete_paths(paths, control));
         }
     }
 
@@ -1436,9 +1484,7 @@ impl App {
         match action {
             Action::Open => {
                 for icon in icons {
-                    if let Err(error) = icon.open(&self.config) {
-                        message("Open", &format!("{}: {error}", icon.path.display()));
-                    }
+                    self.open_icon(&icon);
                 }
             }
             Action::OpenWith => {
@@ -1486,8 +1532,8 @@ impl App {
                     && !self.file_operation_busy()
                 {
                     let paths = icons.into_iter().map(|icon| icon.path).collect();
-                    self.start_file_operation("Move to Trash", |control| {
-                        remove_paths(paths, false, control)
+                    self.start_file_operation("Move to Trash", None, |control| {
+                        trash_paths(paths, control)
                     });
                 }
             }
@@ -1503,6 +1549,17 @@ impl App {
                         .replace("{count}", &icons.len().to_string())
                 };
 
+                let targets = match icons
+                    .into_iter()
+                    .map(|icon| DeleteTarget::capture(icon.path))
+                    .collect::<io::Result<Vec<_>>>()
+                {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        message(DELETE_TITLE, &error.to_string());
+                        return;
+                    }
+                };
                 let dialog = gtk::MessageDialog::new(
                     gtk::Window::NONE,
                     gtk::DialogFlags::empty(),
@@ -1513,14 +1570,16 @@ impl App {
 
                 dialog.add_buttons(&[
                     ("Cancel", gtk::ResponseType::Cancel),
-                    ("Delete Permanently", gtk::ResponseType::Accept),
+                    (DELETE_TITLE, gtk::ResponseType::Accept),
                 ]);
                 dialog.set_default_response(gtk::ResponseType::Cancel);
-                let paths: Vec<_> = icons.into_iter().map(|icon| icon.path).collect();
+                let targets = Cell::new(Some(targets));
                 let tx = self.delete_tx.clone();
                 dialog.connect_response(move |dialog, response| {
-                    if response == gtk::ResponseType::Accept {
-                        let _ = tx.send(paths.clone());
+                    if response == gtk::ResponseType::Accept
+                        && let Some(targets) = targets.take()
+                    {
+                        let _ = tx.send(targets);
                     }
 
                     dialog.close();
@@ -1673,9 +1732,7 @@ impl App {
                 }
                 xkb::Keysym::Return | xkb::Keysym::KP_Enter if self.navigation_ready() => {
                     if let Some(icon) = self.keyboard_icon.and_then(|id| self.desktop.get(id)) {
-                        if let Err(error) = icon.open(&self.config) {
-                            message("Open", &format!("{}: {error}", icon.path.display()));
-                        }
+                        self.open_icon(icon);
                     } else if self.selected.len() == 1 {
                         self.menu_action(Action::Open);
                     }
@@ -2240,6 +2297,46 @@ fn create_item(
     }
 
     Err(io::Error::other("Could not find a free name."))
+}
+
+fn confirm_run(
+    path: &Path,
+    prompt: &str,
+    button: &str,
+    run: impl FnOnce() -> Result<(), Box<dyn std::error::Error>> + 'static,
+) {
+    let dialog = gtk::MessageDialog::new(
+        gtk::Window::NONE,
+        gtk::DialogFlags::empty(),
+        gtk::MessageType::Warning,
+        gtk::ButtonsType::None,
+        prompt,
+    );
+    dialog.set_secondary_text(Some(&format!(
+        "{}\n\nThis file can run commands on your computer. Only run files you trust.",
+        path.display()
+    )));
+    dialog.add_buttons(&[
+        ("Cancel", gtk::ResponseType::Cancel),
+        (button, gtk::ResponseType::Accept),
+    ]);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let path = path.to_owned();
+    let run = Cell::new(Some(run));
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept
+            && let Some(run) = run.take()
+            && let Err(error) = run()
+        {
+            message("Open", &format!("{}: {error}", path.display()));
+        }
+        dialog.close();
+    });
+    dialog.show_all();
+    if let Some(cancel) = dialog.widget_for_response(gtk::ResponseType::Cancel) {
+        cancel.grab_focus();
+    }
+    dialog.present();
 }
 
 fn open_with(path: &Path) {

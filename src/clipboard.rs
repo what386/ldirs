@@ -221,6 +221,11 @@ struct PendingPaste {
     source: PendingSource,
 }
 
+pub struct ReceivedPaste {
+    pub paste: Paste,
+    pub offer: Option<DropOffer>,
+}
+
 enum PendingSource {
     Clipboard {
         kde_cut: Option<ClipboardRead>,
@@ -245,7 +250,6 @@ pub struct Clipboard {
     owned: Option<FileSelection>,
     pending: Option<PendingPaste>,
     drag_offer: Option<DropOffer>,
-    finishing_drop: Option<DropOffer>,
     cut_paths: HashSet<PathBuf>,
     generation: u64,
 }
@@ -264,7 +268,6 @@ impl Clipboard {
             owned: None,
             pending: None,
             drag_offer: None,
-            finishing_drop: None,
             cut_paths: HashSet::new(),
             generation: 0,
         }
@@ -472,11 +475,10 @@ impl Clipboard {
         self.drag_offer.as_ref().map(|offer| offer.location)
     }
 
-    pub fn take_local_drop(&mut self) -> Option<(DropLocation, DndAction)> {
+    pub fn take_local_drop(&mut self) -> Option<(DropOffer, DndAction)> {
         let offer = self.drag_offer.take()?;
-        let drop = (offer.location, offer.action()?);
-        self.finishing_drop = Some(offer);
-        Some(drop)
+        let action = offer.action()?;
+        Some((offer, action))
     }
 
     pub fn drop_files(&mut self, folder: Option<PathBuf>) -> io::Result<()> {
@@ -502,15 +504,13 @@ impl Clipboard {
         self.pending.is_some()
     }
 
-    pub fn is_dropping(&self) -> bool {
-        self.finishing_drop.is_some()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.source, PendingSource::Drop { .. }))
+    pub fn is_receiving_drop(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.source, PendingSource::Drop { .. }))
     }
 
-    pub fn poll(&mut self) -> Option<(&'static str, Result<Paste, String>)> {
+    pub fn poll(&mut self) -> Option<(&'static str, Result<ReceivedPaste, String>)> {
         let pending = self.pending.as_mut()?;
         let title = match &pending.source {
             PendingSource::Clipboard { .. } => "Paste",
@@ -547,34 +547,32 @@ impl Clipboard {
                 generation,
             } => {
                 let kde_cut = kde_cut.is_some_and(|value| value.bytes.first() == Some(&b'1'));
-                FileSelection::parse(&pending.files.bytes, mime, kde_cut).map(|selection| Paste {
-                    selection,
-                    folder: pending.folder,
-                    origin: PasteOrigin::Clipboard(generation),
+                FileSelection::parse(&pending.files.bytes, mime, kde_cut).map(|selection| {
+                    ReceivedPaste {
+                        paste: Paste {
+                            selection,
+                            folder: pending.folder,
+                            origin: PasteOrigin::Clipboard(generation),
+                        },
+                        offer: None,
+                    }
                 })
             }
             PendingSource::Drop { offer, action } => {
                 FileSelection::from_drop(&pending.files.bytes, action).map(|selection| {
-                    let location = offer.location;
-                    self.finishing_drop = Some(offer);
-                    Paste {
-                        selection,
-                        folder: pending.folder,
-                        origin: PasteOrigin::Drop(location),
+                    ReceivedPaste {
+                        paste: Paste {
+                            selection,
+                            folder: pending.folder,
+                            origin: PasteOrigin::Drop(offer.location),
+                        },
+                        offer: Some(offer),
                     }
                 })
             }
         };
 
         Some((title, paste))
-    }
-
-    pub fn finish_drop(&mut self, success: bool) {
-        if let Some(offer) = self.finishing_drop.take()
-            && success
-        {
-            offer.finish();
-        }
     }
 
     pub fn finish(&mut self, result: &PasteResult, serial: u32) {
@@ -813,6 +811,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<FileSelection>> for App {
 
                 source.destroy();
             }
+            wl_data_source::Event::DndDropPerformed => state.file_drag_drop_performed(source),
             wl_data_source::Event::DndFinished => {
                 state.finish_file_drag(source);
                 source.destroy();

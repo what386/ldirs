@@ -2,8 +2,12 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    process::Command,
     time::SystemTime,
 };
 
@@ -220,9 +224,7 @@ impl Icon {
     }
 
     pub fn open(&self, config: &Config) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(app) = &self.launcher {
-            app.launch(&[], gio::AppLaunchContext::NONE)?;
-        } else if self.drive
+        if self.drive
             && let Some(opener) = &config.mount_opener
         {
             let mut args = gtk::glib::shell_parse_argv(opener)?.into_iter();
@@ -230,7 +232,7 @@ impl Icon {
                 .next()
                 .ok_or_else(|| io::Error::other("No file manager configured"))?;
 
-            spawn_command(command, args, &self.path)?;
+            spawn_command(Command::new(command).args(args).arg(&self.path))?;
         } else {
             open_path(&self.path)?;
         }
@@ -246,15 +248,38 @@ pub fn open_path(path: &Path) -> Result<(), gtk::glib::Error> {
     )
 }
 
-fn spawn_command(
-    command: std::ffi::OsString,
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-    path: &Path,
-) -> io::Result<()> {
-    let mut child = std::process::Command::new(command)
-        .args(args)
-        .arg(path)
-        .spawn()?;
+pub struct Executable {
+    path: PathBuf,
+    original: fs::Metadata,
+}
+
+impl Executable {
+    pub fn for_path(path: &Path) -> Option<Self> {
+        let path = std::path::absolute(path).ok()?;
+        let original = path.metadata().ok()?;
+        (original.is_file() && original.mode() & 0o111 != 0).then_some(Self { path, original })
+    }
+
+    pub fn run(self) -> io::Result<()> {
+        let current = self.path.metadata()?;
+        let fingerprint =
+            |meta: &fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        if fingerprint(&current) != fingerprint(&self.original) {
+            return Err(io::Error::other(
+                "The program changed before it could be run",
+            ));
+        }
+
+        let folder = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing program folder"))?;
+        spawn_command(Command::new(&self.path).current_dir(folder))
+    }
+}
+
+fn spawn_command(command: &mut Command) -> io::Result<()> {
+    let mut child = command.spawn()?;
 
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -866,6 +891,27 @@ fn place_pending(ordered: &mut Vec<Icon>, pending: Vec<Icon>, slots: &[Point], c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_requires_an_executable_regular_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("program");
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Executable::for_path(&path).is_none());
+        assert!(Executable::for_path(directory.path()).is_none());
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = Executable::for_path(&path).unwrap();
+        fs::rename(&path, directory.path().join("original")).unwrap();
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            program.run().unwrap_err().to_string(),
+            "The program changed before it could be run"
+        );
+    }
 
     fn screen() -> Screen {
         Screen {
