@@ -58,7 +58,8 @@ tooltip_delay_ms = "off"
 
 ## Use the desktop
 
-- **Open** an item by double-clicking it. To choose an app for a file, use **Open With…** from its right-click menu.
+- **Open** an item by double-clicking it. Executable files and application launchers ask for confirmation before running. To choose an app for a file, use **Open With…** from its right-click menu.
+- If the desktop runs out of icon slots, use **More → Open Desktop Folder** to access all files. Additional icons appear as slots free up.
 - **Move** items by dragging them. Drop them on a highlighted folder icon to move them inside.
 - **Drag files into another app** to copy, move, or open them as supported by that app.
 - **Drop files onto the desktop** from a Wayland file manager to move them into the desktop directory. If the drag offers only a copy or the compositor selects copy, `ldirs` copies the files instead. Icons snap to the nearest free grid cells by default. In free placement, the first icon can land directly at the drop point if there is room.
